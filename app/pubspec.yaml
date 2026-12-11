@@ -1,7 +1,7 @@
 name: pairlink
 description: Pair devices and communicate using pre-shared keys.
 publish_to: none
-version: 0.2.2+4
+version: 0.3.0+5
 
 environment:
   sdk: ^3.14.0

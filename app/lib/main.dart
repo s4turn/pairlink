@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -15,6 +16,7 @@ import 'core.dart';
 import 'pairing_print.dart';
 import 'updates.dart';
 import 'vault_lock.dart';
+import 'verification.dart';
 
 const _vault = FlutterSecureStorage(
   aOptions: AndroidOptions(
@@ -212,6 +214,7 @@ List<Map<String, dynamic>> _rows(Object? raw) =>
 enum _Section {
   contacts('Contacts', Icons.people_outline_rounded, Icons.people_rounded),
   pair('Pair', Icons.qr_code_2_outlined, Icons.qr_code_2_rounded),
+  verify('Verify', Icons.fact_check_outlined, Icons.fact_check),
   introduce('Introduce', Icons.hub_outlined, Icons.hub),
   settings('Device', Icons.settings_outlined, Icons.settings_rounded);
 
@@ -242,6 +245,10 @@ class _WorkspaceState extends State<_Workspace> {
   Map<String, dynamic> _profile = {};
   List<Map<String, dynamic>> _contacts = [];
   List<Map<String, dynamic>> _introductions = [];
+  List<IdentityRecord> _lookups = [], _questions = [];
+  IdentityRecord? _senderLookup, _recipientLookup, _serviceLookup;
+  Timer? _verificationExpiry;
+  VerificationUse? _introFocus;
   List<Map<String, dynamic>> _resumable = [];
   List<Map<String, dynamic>> _messages = [];
   Map<String, dynamic> _gateway = {};
@@ -292,6 +299,7 @@ class _WorkspaceState extends State<_Workspace> {
 
   @override
   void dispose() {
+    _verificationExpiry?.cancel();
     for (final input in [
       _messageField,
       _deviceName,
@@ -316,6 +324,8 @@ class _WorkspaceState extends State<_Workspace> {
     final profile = _record(await widget.call('profile'));
     final contacts = _rows(await widget.call('contacts'));
     final introductions = _rows(await widget.call('introductions'));
+    final verificationReadAt = DateTime.now();
+    final verification = _record(await widget.call('verify_list'));
     final resumable = _rows(await widget.call('pair_resumable'));
     final gateway = _desktop && widget.persistSettings
         ? _record(await widget.call('gateway_status'))
@@ -329,15 +339,59 @@ class _WorkspaceState extends State<_Workspace> {
       _profile = profile;
       _contacts = contacts;
       _introductions = introductions;
+      _lookups = _rows(verification['outgoing']);
+      _questions = _rows(verification['incoming']);
       _resumable = resumable;
       _messages = messages;
       _gateway = gateway;
     });
+    _scheduleExpiry(verificationReadAt);
+  }
+
+  void _scheduleExpiry(DateTime readAt) {
+    _verificationExpiry?.cancel();
+    final deadlines = <int>[
+      for (final r in _questions)
+        if (r['expires'] is int) r['expires'] as int,
+      for (final r in _lookups) ...[
+        if (r['expires'] is int) r['expires'] as int,
+        for (final w in r['witnesses'] as List)
+          if (w['valid_until'] is int) w['valid_until'] as int,
+      ],
+    ];
+    final delay = verificationRefreshDelay(deadlines, readAt, DateTime.now());
+    if (delay != null) _verificationExpiry = Timer(delay, _refreshExpiry);
+  }
+
+  Future<void> _refreshExpiry() async {
+    if (_busy) {
+      _verificationExpiry = Timer(const Duration(seconds: 1), _refreshExpiry);
+      return;
+    }
+    try {
+      final verificationReadAt = DateTime.now();
+      final data = _record(await widget.call('verify_list'));
+      if (!mounted) return;
+      setState(() {
+        _lookups = _rows(data['outgoing']);
+        _questions = _rows(data['incoming']);
+      });
+      _scheduleExpiry(verificationReadAt);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _lookups = [];
+        _questions = [];
+        _notice = error.toString();
+        _error = true;
+      });
+    }
   }
 
   Future<void> _run(
     Future<void> Function() action, {
     bool reload = true,
+    bool refreshOnError = false,
   }) async {
     if (_busy) return;
     setState(() {
@@ -349,6 +403,14 @@ class _WorkspaceState extends State<_Workspace> {
       await action();
       if (reload) await _reload();
     } catch (error) {
+      if (refreshOnError) {
+        // Re-read evidence if the core rejected a recently changed lookup.
+        try {
+          await _reload();
+        } catch (_) {
+          if (mounted) setState(() => _lookups = []);
+        }
+      }
       _notice = error.toString();
       _error = true;
     } finally {
@@ -426,6 +488,8 @@ class _WorkspaceState extends State<_Workspace> {
       }, reload: false);
 
   Future<void> _select(String id) => _run(() async {
+    if (_serviceLookup != null) _serviceName.clear();
+    _serviceLookup = null;
     _peer = id;
     _serviceMode = false;
     _serviceOutput = null;
@@ -443,16 +507,21 @@ class _WorkspaceState extends State<_Workspace> {
     _messageField.clear();
   });
 
-  Future<void> _getService() => _run(() async {
-    final arguments = {
-      'peer': _peer,
-      'service': _serviceName.text.trim(),
-      'address': _serviceAddress.text.trim(),
-      'path': _servicePath.text.trim(),
-    };
-    final result = _record(await widget.call('service_get', arguments));
-    _serviceOutput = 'HTTP ${result['status']}\n${result['body']}';
-  }, reload: false);
+  Future<void> _getService() => _run(
+    () async {
+      final arguments = {
+        ..._lookupArguments(_serviceLookup),
+        'peer': _peer,
+        'service': _serviceName.text.trim(),
+        'address': _serviceAddress.text.trim(),
+        'path': _servicePath.text.trim(),
+      };
+      final result = _record(await widget.call('service_get', arguments));
+      _serviceOutput = 'HTTP ${result['status']}\n${result['body']}';
+    },
+    reload: false,
+    refreshOnError: _serviceLookup != null,
+  );
 
   Future<void> _serviceAccess(bool grant) => _run(() async {
     final service = _serviceName.text.trim();
@@ -531,9 +600,88 @@ class _WorkspaceState extends State<_Workspace> {
     _notice = 'Device settings saved.';
   });
 
+  Map<String, Object?> _lookupArguments(IdentityRecord? lookup) => {
+    if (lookup != null) ...{
+      'verification': lookup['id'],
+      'organization': lookup['organization'],
+      'service': lookup['service'],
+    },
+  };
+
+  bool _lookupReady(IdentityRecord? lookup) =>
+      lookup == null ||
+      _lookups.any(
+        (r) =>
+            r['id'] == lookup['id'] &&
+            r['organization'] == lookup['organization'] &&
+            r['service'] == lookup['service'] &&
+            r['status'] == 'confirmed' &&
+            r['endpoint'] == lookup['endpoint'],
+      );
+
+  void _useLookup(IdentityRecord record, VerificationUse use) {
+    if (!_lookupReady(record)) return;
+    final endpoint = record['endpoint'] as String;
+    if (use == VerificationUse.service) {
+      _run(() async {
+        if (_peer != endpoint) {
+          _messageField.clear();
+          _messages = [];
+        }
+        _peer = endpoint;
+        _serviceMode = true;
+        _serviceOutput = null;
+        _serviceAddress.clear();
+        _servicePath.text = '/';
+        _serviceName.text = record['service'] as String;
+        _serviceLookup = record;
+        _section = _Section.contacts;
+      });
+      return;
+    }
+    setState(() {
+      _introductionCode = null;
+      _notice = null;
+      _introFocus = use;
+      if (use == VerificationUse.sender) {
+        _senderId.text = endpoint;
+        _senderName.text = record['organization'] as String;
+        _senderLookup = record;
+      } else {
+        _recipientId.text = endpoint;
+        _recipientName.text = record['organization'] as String;
+        _recipientLookup = record;
+      }
+      _section = _Section.introduce;
+    });
+  }
+
+  Widget _lookupScope(IdentityRecord lookup, VoidCallback clear) {
+    final current = _lookups.where((r) => r['id'] == lookup['id']).firstOrNull;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '${lookup['organization']} · ${lookup['service']}',
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
+        Text(
+          _lookupReady(lookup)
+              ? 'Using the confirmed identity for this service.'
+              : 'Identity check ${current?['status'] ?? 'unavailable'}. A confirmed result is required to continue.',
+        ),
+        TextButton(
+          onPressed: _busy ? null : () => setState(clear),
+          child: const Text('Clear verified identity'),
+        ),
+      ],
+    );
+  }
+
   Future<void> _invite() => _run(() async {
     final result = _record(
       await widget.call('intro_invite', {
+        ..._lookupArguments(_senderLookup),
         'sender': _senderId.text.trim(),
         'name': _senderName.text.trim(),
         'routes': _routes.toList(),
@@ -541,9 +689,10 @@ class _WorkspaceState extends State<_Workspace> {
     );
     _introductionCode = result['code'] as String;
     _notice = 'Share this invitation with the sender.';
-  });
+  }, refreshOnError: _senderLookup != null);
 
   Future<void> _startIntroduction() async {
+    final lookup = _recipientLookup;
     final name = _recipientName.text.trim();
     final recipient = _recipientId.text.trim().toLowerCase();
     if (name.isEmpty || !RegExp(r'^[0-9a-f]{32}$').hasMatch(recipient)) {
@@ -559,6 +708,7 @@ class _WorkspaceState extends State<_Workspace> {
     await _run(() async {
       final preview = _record(
         await widget.call('intro_preview', {
+          ..._lookupArguments(lookup),
           'code': code,
           'recipient': recipient,
         }),
@@ -574,6 +724,7 @@ class _WorkspaceState extends State<_Workspace> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (lookup != null) Text('Service ${lookup['service']}'),
                 SelectableText(recipient),
                 const SizedBox(height: 12),
                 const Text(
@@ -603,6 +754,7 @@ class _WorkspaceState extends State<_Workspace> {
       if (approved != true || !mounted) return;
       final result = _record(
         await widget.call('intro_start', {
+          ..._lookupArguments(lookup),
           'code': code,
           'recipient': recipient,
           'name': name,
@@ -618,7 +770,7 @@ class _WorkspaceState extends State<_Workspace> {
         _notice =
             'Mailbox accepted $accepted introduction packets. Queued on this device: $pending.';
       }
-    });
+    }, refreshOnError: lookup != null);
   }
 
   void _go(_Section section) => setState(() {
@@ -627,12 +779,40 @@ class _WorkspaceState extends State<_Workspace> {
     _error = false;
   });
 
+  Widget _navigationIcon(_Section section, IconData icon) {
+    if (section == _Section.verify && _questions.isNotEmpty) {
+      return Badge.count(count: _questions.length, child: Icon(icon));
+    }
+    return Icon(icon);
+  }
+
   @override
   Widget build(BuildContext context) {
     final destination = _section.index;
     final pages = <_Section, Widget Function()>{
       _Section.contacts: _contactsPage,
       _Section.pair: _pairPage,
+      _Section.verify: () => VerificationPage(
+        contacts: _contacts,
+        outgoing: _lookups,
+        incoming: _questions,
+        busy: _busy,
+        onRequest: (args) => _run(() async {
+          await widget.call('verify_start', {
+            ...args,
+            'relay': _configuredRelay(),
+          });
+          _notice = 'Request queued. Refresh the mailbox for replies.';
+        }),
+        onAnswer: (args) => _run(() async {
+          await widget.call('verify_answer', {
+            ...args,
+            'relay': _configuredRelay(),
+          });
+          _notice = 'Your answer was queued for delivery.';
+        }),
+        onUse: _useLookup,
+      ),
       _Section.introduce: _introducePage,
       _Section.settings: _settingsPage,
     };
@@ -711,8 +891,11 @@ class _WorkspaceState extends State<_Workspace> {
                   destinations: _Section.values
                       .map(
                         (entry) => NavigationDestination(
-                          icon: Icon(entry.icon),
-                          selectedIcon: Icon(entry.activeIcon),
+                          icon: _navigationIcon(entry, entry.icon),
+                          selectedIcon: _navigationIcon(
+                            entry,
+                            entry.activeIcon,
+                          ),
                           label: entry.title,
                         ),
                       )
@@ -733,8 +916,11 @@ class _WorkspaceState extends State<_Workspace> {
                         destinations: _Section.values
                             .map(
                               (entry) => NavigationRailDestination(
-                                icon: Icon(entry.icon),
-                                selectedIcon: Icon(entry.activeIcon),
+                                icon: _navigationIcon(entry, entry.icon),
+                                selectedIcon: _navigationIcon(
+                                  entry,
+                                  entry.activeIcon,
+                                ),
                                 label: Text(entry.title),
                               ),
                             )
@@ -791,10 +977,12 @@ class _WorkspaceState extends State<_Workspace> {
     TextEditingController controller,
     String label, {
     String? hint,
+    bool readOnly = false,
   }) => Padding(
     padding: const EdgeInsets.only(bottom: 12),
     child: TextField(
       controller: controller,
+      readOnly: readOnly,
       autocorrect: false,
       decoration: InputDecoration(labelText: label, hintText: hint),
     ),
@@ -909,15 +1097,24 @@ class _WorkspaceState extends State<_Workspace> {
       for (final message in _messages) _messageBubble(message),
     ] else if (_serviceMode) ...[
       _panel([
+        if (_serviceLookup case final lookup?)
+          _lookupScope(lookup, () {
+            _serviceLookup = null;
+            _serviceName.clear();
+            _serviceOutput = null;
+          }),
         _field(
           _serviceName,
           'Service name',
           hint: 'Name provided by this contact',
+          readOnly: _serviceLookup != null,
         ),
         _field(_serviceAddress, 'Server address', hint: 'host:port'),
         _field(_servicePath, 'Request path', hint: '/'),
         FilledButton(
-          onPressed: _busy ? null : _getService,
+          onPressed: _busy || !_lookupReady(_serviceLookup)
+              ? null
+              : _getService,
           child: const Text('Connect with shared key'),
         ),
         if (_serviceOutput case final output?) ...[
@@ -928,32 +1125,34 @@ class _WorkspaceState extends State<_Workspace> {
           ),
         ],
       ]),
-      const SizedBox(height: 14),
-      _panel([
-        const Text(
-          'Manage access to your service',
-          style: TextStyle(fontWeight: FontWeight.w700),
-        ),
-        const SizedBox(height: 8),
-        const Text(
-          'Use the service name above to manage this device’s access on your gateway.',
-        ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            OutlinedButton(
-              onPressed: _busy ? null : () => _serviceAccess(true),
-              child: const Text('Grant access'),
-            ),
-            OutlinedButton(
-              onPressed: _busy ? null : () => _serviceAccess(false),
-              child: const Text('Revoke access'),
-            ),
-          ],
-        ),
-      ]),
+      if (_serviceLookup == null) ...[
+        const SizedBox(height: 14),
+        _panel([
+          const Text(
+            'Manage access to your service',
+            style: TextStyle(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'Use the service name above to manage this device’s access on your gateway.',
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton(
+                onPressed: _busy ? null : () => _serviceAccess(true),
+                child: const Text('Grant access'),
+              ),
+              OutlinedButton(
+                onPressed: _busy ? null : () => _serviceAccess(false),
+                child: const Text('Revoke access'),
+              ),
+            ],
+          ),
+        ]),
+      ],
     ] else ...[
       if (_messages.isEmpty)
         const Padding(
@@ -1199,23 +1398,31 @@ class _WorkspaceState extends State<_Workspace> {
         '${format.formatTimeOfDay(TimeOfDay.fromDateTime(end))}';
   }
 
-  Widget _introducePage() => _scroll([
-    _title(
-      'Introductions',
-      'Choose four people or businesses that can independently identify both devices.',
-    ),
-    _panel([
+  Widget _introducePage() {
+    final create = _panel([
       const Text(
         'Create an invitation',
         style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
       ),
       const SizedBox(height: 12),
+      if (_senderLookup case final lookup?)
+        _lookupScope(lookup, () {
+          _senderLookup = null;
+          _senderId.clear();
+          _senderName.clear();
+          _introductionCode = null;
+        }),
       _field(
         _senderId,
         'Verified sender device ID',
         hint: 'Confirm this ID through a trusted channel.',
+        readOnly: _senderLookup != null,
       ),
-      _field(_senderName, 'Name of the sender'),
+      _field(
+        _senderName,
+        'Name of the sender',
+        readOnly: _senderLookup != null,
+      ),
       const Text('Choose four directly paired introducers.'),
       for (final contact in _contacts.where(
         (item) => _provenance(item['provenance']) == 'Paired in person',
@@ -1236,10 +1443,13 @@ class _WorkspaceState extends State<_Workspace> {
                 },
         ),
       FilledButton(
-        onPressed: _busy || _routes.length != 4 ? null : _invite,
+        onPressed: _busy || _routes.length != 4 || !_lookupReady(_senderLookup)
+            ? null
+            : _invite,
         child: const Text('Create introduction invitation'),
       ),
-      if (_introductionCode case final code?) ...[
+      if (_introductionCode case final code?
+          when _lookupReady(_senderLookup)) ...[
         _qr(code),
         OutlinedButton.icon(
           onPressed: () => Clipboard.setData(ClipboardData(text: code)),
@@ -1247,55 +1457,82 @@ class _WorkspaceState extends State<_Workspace> {
           label: const Text('Copy introduction invitation'),
         ),
       ],
-    ]),
-    const SizedBox(height: 14),
-    _panel([
+    ]);
+    final use = _panel([
       const Text(
         'Use an invitation',
         style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
       ),
       const SizedBox(height: 12),
-      _field(_recipientName, 'Name of the recipient'),
+      if (_recipientLookup case final lookup?)
+        _lookupScope(lookup, () {
+          _recipientLookup = null;
+          _recipientId.clear();
+          _recipientName.clear();
+        }),
+      _field(
+        _recipientName,
+        'Name of the recipient',
+        readOnly: _recipientLookup != null,
+      ),
       _field(
         _recipientId,
         'Verified recipient device ID',
         hint: 'Confirm this ID separately from the invitation.',
+        readOnly: _recipientLookup != null,
       ),
       OutlinedButton(
-        onPressed: _busy ? null : _startIntroduction,
+        onPressed: _busy || !_lookupReady(_recipientLookup)
+            ? null
+            : _startIntroduction,
         child: const Text('Import introduction invitation'),
       ),
-    ]),
-    if (_introductions.isNotEmpty) ...[
-      const SizedBox(height: 18),
-      const Text(
-        'Introduction activity',
-        style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+    ]);
+    return _scroll([
+      _title(
+        'Introductions',
+        'Choose four people or businesses that can independently identify both devices.',
       ),
-      for (final item in _introductions)
-        ListTile(
-          title: Text('${item['sender_name']} to ${item['recipient_name']}'),
-          subtitle: item['status'] == 'forwardable'
-              ? SelectableText(
-                  'From ${item['sender_id']}\nTo ${item['recipient_id']}',
-                )
-              : Text(_introductionStatus(item)),
-          trailing: item['status'] == 'forwardable'
-              ? OutlinedButton(
-                  onPressed: _busy
-                      ? null
-                      : () => _run(() async {
-                          await widget.call('intro_forward', {
-                            'session': item['session'],
-                            'relay': _configuredRelay(),
-                          });
-                        }),
-                  child: const Text('Approve and forward'),
-                )
-              : null,
+      OutlinedButton.icon(
+        onPressed: _busy ? null : () => _go(_Section.verify),
+        icon: const Icon(Icons.fact_check_outlined),
+        label: const Text('Look up an identity'),
+      ),
+      const SizedBox(height: 14),
+      if (_introFocus == VerificationUse.recipient) use else create,
+      const SizedBox(height: 14),
+      if (_introFocus == VerificationUse.recipient) create else use,
+      if (_introductions.isNotEmpty) ...[
+        const SizedBox(height: 18),
+        const Text(
+          'Introduction activity',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
         ),
-    ],
-  ]);
+        for (final item in _introductions)
+          ListTile(
+            title: Text('${item['sender_name']} to ${item['recipient_name']}'),
+            subtitle: item['status'] == 'forwardable'
+                ? SelectableText(
+                    'From ${item['sender_id']}\nTo ${item['recipient_id']}',
+                  )
+                : Text(_introductionStatus(item)),
+            trailing: item['status'] == 'forwardable'
+                ? OutlinedButton(
+                    onPressed: _busy
+                        ? null
+                        : () => _run(() async {
+                            await widget.call('intro_forward', {
+                              'session': item['session'],
+                              'relay': _configuredRelay(),
+                            });
+                          }),
+                    child: const Text('Approve and forward'),
+                  )
+                : null,
+          ),
+      ],
+    ]);
+  }
 
   Widget _settingsPage() => _scroll([
     _title('This device'),

@@ -30,6 +30,10 @@ void main() {
       alice.close();
       final reopened = await Core.open(alicePath, aliceKey);
       try {
+        expect(await reopened.call('verify_list'), {
+          'outgoing': [],
+          'incoming': [],
+        });
         expect(await reopened.call('contacts'), [
           containsPair('name', 'Second device'),
         ]);

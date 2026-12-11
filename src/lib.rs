@@ -6,6 +6,8 @@ mod mailbox;
 mod model;
 mod protocol;
 mod relay;
+mod verification;
+pub use verification::validate_verification_scope;
 
 pub use bridge::Bridge;
 pub use host::run_gateway;
@@ -29,6 +31,9 @@ use zeroize::Zeroizing;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const VAULT_LABEL: &[u8] = b"pairlink encrypted vault v1";
+// Version 0.2 reads the authenticated plaintext directly as a JSON State.
+// Mark protected state inside the ciphertext so an old writer cannot drop its guards.
+const VERIFIED_VAULT_HEADER: &[u8] = b"Pairlink verification vault v1\n";
 const MAX_INBOX: usize = 192;
 
 pub struct Vault {
@@ -80,7 +85,11 @@ impl Vault {
             Some(data) => {
                 let plaintext = open(&self.key, VAULT_LABEL, &data)
                     .map_err(|_| "vault could not be unlocked with this device key")?;
-                Ok(serde_json::from_slice(&plaintext)?)
+                Ok(serde_json::from_slice(
+                    plaintext
+                        .strip_prefix(VERIFIED_VAULT_HEADER)
+                        .unwrap_or(&plaintext),
+                )?)
             }
             None => State::new(),
         }
@@ -97,7 +106,11 @@ impl Vault {
         state.upgrade_delivery()?;
         state.expire();
         let result = work(&mut state)?;
-        let bytes = Zeroizing::new(serde_json::to_vec(&state)?);
+        let mut bytes = Zeroizing::new(Vec::new());
+        if state.requires_verification_reader() {
+            bytes.extend_from_slice(VERIFIED_VAULT_HEADER);
+        }
+        serde_json::to_writer(&mut *bytes, &state)?;
         let data = seal(&self.key, VAULT_LABEL, &bytes)?;
         tx.execute("INSERT INTO vault VALUES (1,?1) ON CONFLICT(singleton) DO UPDATE SET data=excluded.data", [data])?;
         tx.commit()?;
@@ -107,6 +120,20 @@ impl Vault {
     pub fn request(&self, request: &Value) -> Result<Value> {
         let text = |field| field_text(request, field);
         let id = |field| parse_id(text(field)?);
+        let verification = || -> Result<Option<(Id, &str)>> {
+            request
+                .get("verification")
+                .map(|_| Ok((id("verification")?, text("organization")?)))
+                .transpose()
+        };
+        let introduction_peer = |state: &State, field| -> Result<(Id, Option<Id>)> {
+            let peer = id(field)?;
+            let proof = verification()?;
+            if let Some((lookup, organization)) = proof {
+                check_verification(state, lookup, peer, text("service")?, organization)?;
+            }
+            Ok((peer, proof.map(|(lookup, _)| lookup)))
+        };
         let operation = text("op")?;
         match operation {
             "profile" => {
@@ -126,6 +153,37 @@ impl Vault {
                         provenance: p.provenance.display()
                     })
                     .collect::<Vec<_>>()))
+            }),
+            "verify_list" => self.read(|s| Ok(s.verification_list())),
+            "verify_start" => self.queue_and_flush(text("relay")?, |s| {
+                let witnesses = request["witnesses"]
+                    .as_array()
+                    .ok_or("expected a list of witness IDs")?;
+                let witnesses = witnesses
+                    .iter()
+                    .map(|v| parse_id(v.as_str().ok_or("invalid witness ID")?))
+                    .collect::<Result<Vec<_>>>()?;
+                s.start_verification(
+                    text("organization")?,
+                    text("service")?,
+                    text("policy")?,
+                    &witnesses,
+                )
+            }),
+            "verify_answer" => self.queue_and_flush(text("relay")?, |s| {
+                let valid_until = request
+                    .get("valid_until")
+                    .map(|v| v.as_u64().ok_or("invalid answer expiry"))
+                    .transpose()?;
+                let reviewed = verification::Question {
+                    id: id("id")?,
+                    organization: text("organization")?.to_owned(),
+                    service: text("service")?.to_owned(),
+                    expires: request["expires"]
+                        .as_u64()
+                        .ok_or("missing question expiry")?,
+                };
+                s.answer_question(id("requester")?, &reviewed, id("endpoint")?, valid_until)
             }),
             "revoke" => self.write(|s| s.revoke(id("peer")?)),
             "pair_start" => {
@@ -157,16 +215,24 @@ impl Vault {
             "sync" => self.sync(text("relay")?),
             "intro_invite" => {
                 let route_ids = serde_json::from_value::<Vec<String>>(request["routes"].clone())?;
-                self.write(|s| s.intro_invite(id("sender")?, routes(&route_ids)?, text("name")?))
+                self.write(|s| {
+                    let (sender, lookup) = introduction_peer(s, "sender")?;
+                    s.intro_invite(sender, routes(&route_ids)?, text("name")?, lookup)
+                })
             }
-            "intro_preview" => self.read(|s| s.intro_preview(text("code")?, id("recipient")?)),
+            "intro_preview" => self.read(|s| {
+                let (recipient, lookup) = introduction_peer(s, "recipient")?;
+                s.intro_preview(text("code")?, recipient, lookup)
+            }),
             "intro_start" => self.queue_and_flush(text("relay")?, |s| {
                 let route_ids = serde_json::from_value::<Vec<String>>(request["routes"].clone())?;
+                let (recipient, lookup) = introduction_peer(s, "recipient")?;
                 s.intro_start(
                     text("code")?,
                     text("name")?,
-                    id("recipient")?,
+                    recipient,
                     routes(&route_ids)?,
+                    lookup,
                 )
             }),
             "intro_forward" => {
@@ -174,12 +240,9 @@ impl Vault {
             }
             "introductions" => self.read(|s| Ok(s.introductions())),
             "service_get" => {
-                let r = self.fetch_service(
-                    text("peer")?,
-                    text("service")?,
-                    text("address")?,
-                    text("path")?,
-                )?;
+                let credential =
+                    self.client_credential(id("peer")?, text("service")?, verification()?)?;
+                let r = pairlink_transport::get(text("address")?, &credential, text("path")?)?;
                 Ok(json!({"status":r.status,"body":String::from_utf8_lossy(&r.body)}))
             }
             "gateway_status" => {
@@ -251,7 +314,7 @@ impl Vault {
         address: &str,
         path: &str,
     ) -> Result<pairlink_transport::HttpResponse> {
-        let credential = self.client_credential(parse_id(peer)?, service)?;
+        let credential = self.client_credential(parse_id(peer)?, service, None)?;
         Ok(pairlink_transport::get(address, &credential, path)?)
     }
 
@@ -261,13 +324,23 @@ impl Vault {
         service: &str,
         address: &str,
     ) -> Result<pairlink_transport::TlsStream> {
-        let credential = self.client_credential(parse_id(peer)?, service)?;
+        let credential = self.client_credential(parse_id(peer)?, service, None)?;
         Ok(pairlink_transport::connect(address, &credential)?)
     }
 
-    fn client_credential(&self, server: Id, service: &str) -> Result<Credential> {
+    fn client_credential(
+        &self,
+        server: Id,
+        service: &str,
+        verification: Option<(Id, &str)>,
+    ) -> Result<Credential> {
         valid_service(service)?;
-        self.read(|s| service_credential(&s.peer(&server)?.root, s.profile.id, server, service))
+        self.read(|s| {
+            if let Some((id, organization)) = verification {
+                check_verification(s, id, server, service, organization)?;
+            }
+            service_credential(&s.peer(&server)?.root, s.profile.id, server, service)
+        })
     }
 
     pub fn service_credentials(&self, service: &str) -> Result<Vec<Credential>> {
@@ -287,6 +360,19 @@ impl Vault {
                 .collect()
         })
     }
+}
+
+fn check_verification(
+    state: &State,
+    id: Id,
+    peer: Id,
+    service: &str,
+    organization: &str,
+) -> Result<()> {
+    if state.verified_endpoint(id, Some(service), Some(organization))? != peer {
+        return Err("verification identifies a different device".into());
+    }
+    Ok(())
 }
 
 fn valid_service(service: &str) -> Result<()> {

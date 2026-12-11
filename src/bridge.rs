@@ -33,7 +33,7 @@ impl Bridge {
     pub fn serve(self, peer: &str, service: &str, remote: &str) -> Result<()> {
         // Validate the selected relationship before opening it to desktop clients.
         self.vault
-            .client_credential(crate::parse_id(peer)?, service)?;
+            .client_credential(crate::parse_id(peer)?, service, None)?;
         while let Ok(request) = self.listener.recv() {
             let mut auth = request
                 .headers()

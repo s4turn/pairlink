@@ -31,6 +31,7 @@ void main() {
           ]) async {
             operations.add(operation);
             return switch (operation) {
+              'verify_list' => {'outgoing': [], 'incoming': []},
               'profile' => {'id': 'device-id', 'name': 'This device'},
               'contacts' || 'introductions' || 'pair_resumable' => [],
               'pair_start' => {'code': 'test fixture for a pairing offer'},
@@ -81,6 +82,7 @@ void main() {
       PairlinkApp(
         openForTesting: () async {
           return (op, [args = const <String, Object?>{}]) async => switch (op) {
+            'verify_list' => {'outgoing': [], 'incoming': []},
             'profile' => {'id': 'a', 'name': 'Me'},
             'contacts' || 'introductions' => [],
             'pair_resumable' => [
@@ -123,6 +125,7 @@ void main() {
             return (op, [args = const <String, Object?>{}]) async {
               if (op == 'intro_start') starts.add(args);
               return switch (op) {
+                'verify_list' => {'outgoing': [], 'incoming': []},
                 'profile' => {'id': 'a', 'name': 'Me'},
                 'contacts' || 'introductions' || 'pair_resumable' => [],
                 'intro_preview' when args['recipient'] == id => {
@@ -177,6 +180,7 @@ void main() {
           ]) async {
             calls.add((operation, arguments));
             return switch (operation) {
+              'verify_list' => {'outgoing': [], 'incoming': []},
               'profile' => {'id': 'device-id', 'name': 'This device'},
               'contacts' => [
                 {'id': 'peer-id', 'name': 'Peer', 'provenance': 'direct'},

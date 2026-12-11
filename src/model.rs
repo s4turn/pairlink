@@ -96,6 +96,8 @@ pub(crate) struct PendingPair {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct OutgoingIntro {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Id>,
     #[serde(default)]
     pub routes: [Id; 4],
     pub expires: u64,
@@ -120,6 +122,8 @@ pub(crate) struct Invitation {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct IncomingIntro {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Id>,
     pub invitation: Invitation,
     pub name: String,
     pub packets: Vec<Packet>,
@@ -164,6 +168,8 @@ pub struct Envelope {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Queued {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Id>,
     pub envelope: Envelope,
     pub message: Option<String>,
     pub at: u64,
@@ -195,6 +201,8 @@ pub(crate) enum Payload {
     Forward { packet: Packet, expires: u64 },
     IntroAck { session: Id },
     IntroCommit { session: Id },
+    VerificationQuery(crate::verification::Question),
+    VerificationAnswer(crate::verification::Answer),
 }
 
 impl Envelope {
@@ -259,6 +267,8 @@ pub(crate) struct State {
     pub incoming: BTreeMap<String, IncomingIntro>,
     pub outgoing: BTreeMap<String, OutgoingIntro>,
     pub forwards: BTreeMap<String, Forward>,
+    #[serde(default)]
+    pub verification: crate::verification::Verification,
     pub grants: BTreeMap<String, Vec<String>>,
     pub messages: Vec<Message>,
     pub outbox: BTreeMap<String, Queued>,
@@ -293,6 +303,7 @@ impl State {
             outgoing: BTreeMap::new(),
             forwards: BTreeMap::new(),
             grants: BTreeMap::new(),
+            verification: Default::default(),
             messages: vec![],
             outbox: BTreeMap::new(),
             delivery_version: 2,

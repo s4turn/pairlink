@@ -226,6 +226,22 @@ fn paired_service_uses_authorized_credential_and_observes_revocation() {
     let client = env.vault("Client", 1);
     let server = env.vault("Server", 2);
     pair(&client, &server);
+    let authority = env.vault("Local registry", 3);
+    pair(&client, &authority);
+    let lookup = ask(
+        &client,
+        json!({"op":"verify_start", "organization":"Test Bank (US)",
+        "service":"internal", "policy":"authority", "witnesses":[id(&authority)], "relay":env.relay}),
+    );
+    env.sync(&authority);
+    let question = &ask(&authority, json!({"op":"verify_list"}))["incoming"][0];
+    ask(
+        &authority,
+        json!({"op":"verify_answer","requester":id(&client),"id":lookup["id"],
+        "organization": question["organization"], "service":question["service"], "expires":question["expires"],
+        "endpoint":id(&server),"relay":env.relay}),
+    );
+    env.sync(&client);
     ask(
         &server,
         json!({"op":"service_grant","peer":id(&client),"service":"internal"}),
@@ -263,11 +279,26 @@ fn paired_service_uses_authorized_credential_and_observes_revocation() {
     let (address, worker) = host(server.service_credentials("internal").unwrap());
     let response = ask(
         &client,
-        json!({"op":"service_get","peer":id(&server),"service":"internal","address":address,"path":"/health"}),
+        json!({"op":"service_get","peer":id(&server),"service":"internal","address":address,"path":"/health",
+            "organization":"Test Bank (US)","verification":lookup["id"]}),
     );
     assert_eq!(response["status"], 200);
     assert_eq!(response["body"], "ok");
     worker.join().unwrap().unwrap();
+
+    for (peer, organization, service) in [
+        (id(&server), "Test Bank (CA)", "internal"),
+        (id(&server), "Test Bank (US)", "other-service"),
+        (id(&authority), "Test Bank (US)", "internal"),
+    ] {
+        let req = json!({"op":"service_get","peer":peer,"service":service,"organization":organization,
+            "verification":lookup["id"], "address":"127.0.0.1:0","path":"/"});
+        assert!(client
+            .request(&req)
+            .unwrap_err()
+            .to_string()
+            .contains("verification"));
+    }
 
     let (remote, bridged_connection) = host(server.service_credentials("internal").unwrap());
     let bridge_client = Vault::open(
@@ -305,6 +336,132 @@ fn paired_service_uses_authorized_credential_and_observes_revocation() {
     let (address, worker) = host(server.service_credentials("internal").unwrap());
     assert!(client.request(&json!({"op":"service_get","peer":id(&server),"service":"internal","address":address,"path":"/health"})).is_err());
     assert!(worker.join().unwrap().is_err());
+}
+
+#[test]
+fn an_older_vault_writer_cannot_discard_in_progress_identity_checks() {
+    let env = TestEnvironment::new();
+    let client = env.vault("Client", 1);
+    let authority = env.vault("Authority", 2);
+    pair(&client, &authority);
+    let legacy_reader = || -> Result<State> {
+        let blob: Vec<u8> = client.connection()?.query_row(
+            "SELECT data FROM vault WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_slice(&open(
+            &client.key,
+            VAULT_LABEL,
+            &blob,
+        )?)?)
+    };
+    assert!(legacy_reader().is_ok());
+    let lookup = ask(
+        &client,
+        json!({"op":"verify_start","organization":"Test Bank (US)","service":"retail",
+        "policy":"authority","witnesses":[id(&authority)],"relay":env.relay}),
+    );
+    assert!(legacy_reader().is_err());
+    let reopened = Vault::open(&client.file, &hex::encode([1; 32])).unwrap();
+    assert_eq!(
+        ask(&reopened, json!({"op":"verify_list"}))["outgoing"][0]["id"],
+        lookup["id"]
+    );
+}
+
+#[test]
+fn late_witness_disagreement_cancels_a_guarded_introduction() {
+    let env = TestEnvironment::new();
+    let client = env.vault("Client", 1);
+    let bank = env.vault("Bank", 2);
+    let routes = [
+        env.vault("One", 3),
+        env.vault("Two", 4),
+        env.vault("Three", 5),
+        env.vault("Four", 6),
+    ];
+    for route in &routes {
+        pair(&client, route);
+        pair(&bank, route);
+    }
+    let ids: Vec<_> = routes.iter().map(id).collect();
+    let lookup = ask(
+        &client,
+        json!({"op":"verify_start","organization":"Test Bank (US)",
+        "service":"retail","policy":"crowd","witnesses":ids[..3],"relay":env.relay}),
+    );
+    let client_id = id(&client);
+    let bank_id = id(&bank);
+    let answer = |witness: &Vault, endpoint: &str| {
+        env.sync(witness);
+        let question = &ask(witness, json!({"op":"verify_list"}))["incoming"][0];
+        ask(
+            witness,
+            json!({"op":"verify_answer","id":lookup["id"],"requester":client_id,
+            "organization":question["organization"], "service":question["service"], "expires":question["expires"],
+            "endpoint":endpoint,"relay":env.relay}),
+        );
+        env.sync(&client);
+    };
+    answer(&routes[0], &bank_id);
+    let invitation = ask(
+        &bank,
+        json!({"op":"intro_invite","sender":client_id,"name":"Client","routes":ids}),
+    );
+    let mut request = json!({"op":"intro_preview","code":invitation["code"],"verification":lookup["id"],
+        "organization":"Test Bank (US)","service":"retail","recipient":bank_id});
+    assert!(client.request(&request).is_err());
+    answer(&routes[1], &bank_id);
+    ask(
+        &client,
+        json!({"op":"intro_invite","sender":bank_id, "name":"Bank","routes":ids,
+        "organization":"Test Bank (US)","service":"retail","verification":lookup["id"]}),
+    );
+    let manual_preview =
+        json!({"op":"intro_preview","code":invitation["code"],"recipient":bank_id});
+    assert!(client
+        .request(&manual_preview)
+        .unwrap_err()
+        .to_string()
+        .contains("different identity check"));
+    assert_eq!(ask(&client, request.clone())["recipient"], bank_id);
+    request["op"] = json!("intro_start");
+    request["name"] = json!("Bank");
+    request["routes"] = json!(ids);
+    request["relay"] = json!(env.relay);
+    ask(&client, request.clone());
+    answer(&routes[2], &hex::encode([12; 16]));
+    assert_eq!(
+        ask(&client, json!({"op":"verify_list"}))["outgoing"][0]["status"],
+        "conflict"
+    );
+    assert!(client.request(&request).is_err());
+
+    // The mailbox may already hold all four shares. Completing the bank's half
+    // must not install a contact on the client after it observed the disagreement.
+    for route in &routes[..2] {
+        env.sync(route);
+        let forwards = ask(route, json!({"op":"introductions"}));
+        ask(
+            route,
+            json!({"op":"intro_forward","session":forwards[0]["session"],"relay":env.relay}),
+        );
+    }
+    env.sync(&bank);
+    env.sync(&client);
+    assert!(!ask(&client, json!({"op":"contacts"}))
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == bank_id));
+    client
+        .read(|s| {
+            assert!(s.outgoing.is_empty());
+            assert!(s.outbox.values().all(|q| q.verification.is_none()));
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -458,7 +615,7 @@ fn legacy_introduction_requires_a_fresh_pairing_and_preserves_history() {
         .request(&json!({"op":"service_grant","peer":b_id,"service":"records"}))
         .is_err());
     assert!(a
-        .client_credential(parse_id(&b_id).unwrap(), "records")
+        .client_credential(parse_id(&b_id).unwrap(), "records", None)
         .is_err());
     ask(
         &b,

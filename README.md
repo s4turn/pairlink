@@ -36,9 +36,21 @@ target/release/pairlink mailbox 127.0.0.1:5090 mailbox.sqlite
 2. Open **Pair in person**. Device A displays the first QR code, device B scans it and shows its reply. A scans the reply and displays the confirmation for B. Shield both secret-bearing displays. Choose **Print QR code** to use paper for a pairing step. Keep the printout hidden, collect it promptly, and destroy it after use. For a camera-less PC use the separate one-scan offer. The phone scans that offer privately and both endpoints refresh their shared mailbox to finish. One-scan offers rely on the confidentiality of that single scan and cannot provide an introduction route.
 3. Select the contact and write a message. **Refresh** processes the mailbox. The sender distinguishes queued, mailbox acceptance and authenticated acknowledgement. The relay can see mailbox IDs, traffic timing and sizes. The relay stores opaque ciphertext.
 
-For an introduction, first verify the other person’s device ID through a channel you already trust, such as a recognized phone call. Each person enters the ID obtained independently of the invitation. The recipient selects four directly paired contacts who know both devices and shares the invitation. The sender checks the four local contact names and IDs and approves the roster before any shares leave the device. Each introducer reviews the two endpoints and forwards their packet. Both endpoints refresh to exchange key confirmations. If invitations cross, both devices converge on one session.
+For an introduction, first verify the other person’s device ID. Use **Verify** to ask trusted sources, or obtain the ID independently of the invitation through a channel you already trust. The recipient selects four directly paired contacts who know both devices and shares the invitation. The sender checks the four local contact names and IDs and approves the roster before any shares leave the device. Each introducer reviews the two endpoints and forwards their packet. Both endpoints refresh to exchange key confirmations. If invitations cross, both devices converge on one session.
 
 Two honest routes delivering before expiry suffice when at most one of the four routes is malicious and one other is missing. Independence requires different people or administrative authorities. Two colluding routes can reconstruct the key. The app uses four common directly paired contacts for this operation.
+
+## Verify an organization or service
+
+The **Verify** tab and headless authority are available in the 0.3.0 source. Open **Verify**, enter an exact organization name including its jurisdiction, and enter the service name the organization uses in Pairlink. For example, use `Example Bank (US)` and `online-banking`. You can ask two to six independently controlled contacts or explicitly choose one authority you trust for that lookup. You must have completed the in-person pairing with each source. The sources learn what you asked about. Each answers over its own encrypted channel to you.
+
+Two matching live answers confirm a crowd lookup. If any selected source supplies a conflicting live answer, the result becomes unusable for that lookup, even if two others agreed. Offline sources can leave a lookup pending. Two devices operated by one organization, or two contacts copying the same unverified listing, can agree on the same wrong answer. Choose people or organizations that checked the binding independently. In authority mode, the selected authority alone can determine which endpoint you accept.
+
+After refreshing the mailbox, select a confirmed result to use the endpoint in an introduction, or open the named service if you are already paired with it. Pairlink checks the result again when you use it. A confirmation describes one organization, service and device for at most 24 hours. The bank separately controls access to its customer accounts. A change learned after pairing cannot retract information already sent. Use a fresh lookup when you need a current assertion. Both the requester and its sources need a build that supports **Verify**.
+
+An institution can run its own responder from this repository. [Run a Pairlink identity authority](docs/identity-authority.md)
+
+Version 0.3 opens existing pilot vaults with the same device key. While a vault contains verification records or protected introductions, older clients cannot open it. Keep using the updated app for that vault.
 
 ### Upgrading from the first pilot
 

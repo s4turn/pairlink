@@ -136,8 +136,39 @@ impl State {
             .retain(|_, item| item.version == INTRO_VERSION && item.expires >= time);
         self.forwards.retain(|_, item| item.expires >= time);
         self.expire_delivery(time);
+        self.verification.expire(time);
+        self.prune_unverified_introductions();
         self.seen
             .retain(|_, time_seen| time_seen.saturating_add(MAIL_TTL * 2) >= time);
+    }
+
+    fn prune_unverified_introductions(&mut self) {
+        let guards: std::collections::BTreeSet<_> = self
+            .incoming
+            .values()
+            .filter_map(|i| i.verification)
+            .chain(self.outgoing.values().filter_map(|i| i.verification))
+            .chain(self.outbox.values().filter_map(|q| q.verification))
+            .collect();
+        let invalid: std::collections::BTreeSet<_> = guards
+            .into_iter()
+            .filter(|id| self.verified_endpoint(*id, None, None).is_err())
+            .collect();
+        if !invalid.is_empty() {
+            let keep = |id: Option<Id>| id.is_none_or(|id| !invalid.contains(&id));
+            self.incoming.retain(|_, i| keep(i.verification));
+            self.outgoing.retain(|_, i| keep(i.verification));
+            self.outbox.retain(|_, q| keep(q.verification));
+        }
+    }
+
+    fn recheck_introduction(&self, lookup: Option<Id>, peer: Id) -> Result<()> {
+        if let Some(id) = lookup {
+            if self.verified_endpoint(id, None, None)? != peer {
+                return Err("verification identifies a different device".into());
+            }
+        }
+        Ok(())
     }
 
     pub fn peer(&self, peer: &Id) -> Result<&Contact> {
@@ -151,7 +182,7 @@ impl State {
         Ok(contact)
     }
 
-    fn direct_peer(&self, peer: &Id) -> Result<&Contact> {
+    pub(crate) fn direct_peer(&self, peer: &Id) -> Result<&Contact> {
         let contact = self.peer(peer)?;
         if contact.provenance != Provenance::Physical {
             return Err("introducers must be paired in person".into());
@@ -214,6 +245,7 @@ impl State {
             .entry(envelope.fingerprint())
             .insert_entry(Queued {
                 envelope,
+                verification: None,
                 message,
                 at: now(),
                 carriers: vec![],
@@ -225,7 +257,7 @@ impl State {
             .into_mut()
     }
 
-    fn queue_to(
+    pub(crate) fn queue_to(
         &mut self,
         to: Id,
         payload: &Payload,
@@ -538,7 +570,13 @@ impl State {
         Ok(json!({"id": id}))
     }
 
-    pub fn intro_invite(&mut self, sender: Id, routes: [Id; 4], name: &str) -> Result<Value> {
+    pub fn intro_invite(
+        &mut self,
+        sender: Id,
+        routes: [Id; 4],
+        name: &str,
+        verification: Option<Id>,
+    ) -> Result<Value> {
         let name = valid_name(name)?;
         self.check_intro_available(sender)?;
         for route in &routes {
@@ -562,7 +600,10 @@ impl State {
             if existing.candidate.is_some() {
                 return Err("a confirmed introduction is waiting for its peer commitment".into());
             }
-            if existing.invitation.roster.routes == routes && existing.name == name {
+            if existing.invitation.roster.routes == routes
+                && existing.name == name
+                && existing.verification == verification
+            {
                 return Ok(json!({"code":code("introduction-v2", &existing.invitation)?}));
             }
             return Err("another invitation for this device is already underway".into());
@@ -586,6 +627,7 @@ impl State {
         self.incoming.insert(
             hex::encode(roster.session),
             IncomingIntro {
+                verification,
                 invitation,
                 name,
                 packets: vec![],
@@ -595,7 +637,12 @@ impl State {
         Ok(json!({"code": encoded}))
     }
 
-    fn checked_invitation(&self, encoded: &str, recipient: Id) -> Result<Invitation> {
+    fn checked_invitation(
+        &self,
+        encoded: &str,
+        recipient: Id,
+        verification: Option<Id>,
+    ) -> Result<Invitation> {
         self.check_intro_available(recipient)?;
         let invitation = decode::<Invitation>("introduction-v2", encoded)?;
         let roster = invitation.roster;
@@ -614,11 +661,27 @@ impl State {
         for route in &roster.routes {
             self.direct_peer(route)?;
         }
+        // A crossed invitation may win arbitration. Both local paths must keep
+        // the verification selected by the user even when the other proposal wins.
+        if self.incoming.values().any(|item| {
+            item.invitation.roster.sender == recipient && item.verification != verification
+        }) {
+            return Err(
+                "an existing invitation for this device uses a different identity check".into(),
+            );
+        }
         Ok(invitation)
     }
 
-    pub fn intro_preview(&self, encoded: &str, recipient: Id) -> Result<Value> {
-        let roster = self.checked_invitation(encoded, recipient)?.roster;
+    pub fn intro_preview(
+        &self,
+        encoded: &str,
+        recipient: Id,
+        verification: Option<Id>,
+    ) -> Result<Value> {
+        let roster = self
+            .checked_invitation(encoded, recipient, verification)?
+            .roster;
         let routes: Vec<_> = roster
             .routes
             .iter()
@@ -636,8 +699,9 @@ impl State {
         name: &str,
         recipient: Id,
         mut approved: [Id; 4],
+        verification: Option<Id>,
     ) -> Result<Value> {
-        let invitation = self.checked_invitation(encoded, recipient)?;
+        let invitation = self.checked_invitation(encoded, recipient, verification)?;
         let roster = invitation.roster;
         let name = valid_name(name)?;
         let session = hex::encode(roster.session);
@@ -673,7 +737,8 @@ impl State {
                     expires: invitation.expires,
                 },
                 None,
-            )?;
+            )?
+            .verification = verification;
         }
         let contact = Contact {
             profile: Profile {
@@ -686,6 +751,7 @@ impl State {
         self.outgoing.insert(
             session,
             OutgoingIntro {
+                verification,
                 routes: roster.routes,
                 version: INTRO_VERSION,
                 contact,
@@ -715,6 +781,9 @@ impl State {
     fn receive_forward(&mut self, from: Id, packet: Packet, expires: u64) -> Result<()> {
         let session = hex::encode(packet.roster.session);
         self.direct_peer(&from)?;
+        if let Some(draft) = self.incoming.get(&session) {
+            self.recheck_introduction(draft.verification, packet.roster.sender)?;
+        }
         // An authentic forwarded share can only originate after the local invitation exists.
         // An absent invitation is therefore terminal, including after expiry, completion or cancellation.
         let Some(draft) = self.incoming.get_mut(&session) else {
@@ -767,7 +836,10 @@ impl State {
                     session: packet.roster.session,
                 },
             )?;
-            self.enqueue(ready, None).expires = Some(expires);
+            let verification = draft.verification;
+            let queued = self.enqueue(ready, None);
+            queued.expires = Some(expires);
+            queued.verification = verification;
         } else {
             draft.packets.push(packet);
         }
@@ -882,6 +954,8 @@ impl State {
                         m.status = "acknowledged".into();
                     }
                 }
+                Payload::VerificationQuery(question) => self.receive_question(from, question)?,
+                Payload::VerificationAnswer(answer) => self.receive_answer(from, answer)?,
                 Payload::Introduce { packet, expires } => {
                     let roster = packet.roster;
                     self.direct_peer(&from)?;
@@ -929,6 +1003,7 @@ impl State {
                     envelope.decrypt(&pair.contact.root)
                 {
                     if *session == hex::encode(claimed) {
+                        self.recheck_introduction(pair.verification, from)?;
                         let session = session.clone();
                         let expires = pair.expires;
                         self.add_contact(
@@ -955,6 +1030,7 @@ impl State {
             };
             if let Ok(Payload::IntroCommit { session: claimed }) = envelope.decrypt(&root) {
                 if *session == hex::encode(claimed) {
+                    self.recheck_introduction(draft.verification, from)?;
                     let session = session.clone();
                     let profile = Profile {
                         id: from,
@@ -972,6 +1048,7 @@ impl State {
     pub fn revoke(&mut self, peer: Id) -> Result<Value> {
         let id = hex::encode(peer);
         self.cancel_deliveries(peer);
+        self.verification.revoke(peer);
         self.contacts.remove(&id);
         self.confirmations.remove(&id);
         self.grants.remove(&id);

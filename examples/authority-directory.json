@@ -1,0 +1,10 @@
+{
+  "bindings": [
+    {
+      "organization": "Example Bank (US)",
+      "service": "online-banking",
+      "endpoint": "00000000000000000000000000000001",
+      "valid_until": 946684800
+    }
+  ]
+}

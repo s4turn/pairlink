@@ -106,15 +106,19 @@ impl State {
             let Some(contact) = self.contacts.get(&q.envelope.recipient()) else {
                 return true;
             };
-            if let Ok(Payload::Introduce { packet, .. } | Payload::Forward { packet, .. }) =
-                q.envelope.decrypt(&contact.root)
-            {
-                let roster = packet.roster;
-                return roster.sender != peer
-                    && roster.recipient != peer
-                    && !roster.routes.contains(&peer);
+            match q.envelope.decrypt(&contact.root) {
+                Ok(Payload::Introduce { packet, .. } | Payload::Forward { packet, .. }) => {
+                    let roster = packet.roster;
+                    roster.sender != peer
+                        && roster.recipient != peer
+                        && !roster.routes.contains(&peer)
+                }
+                Ok(Payload::VerificationAnswer(answer)) => answer.endpoint != peer,
+                Ok(Payload::VerificationQuery(question)) => {
+                    !self.verification.includes_peer(question.id, peer)
+                }
+                _ => true,
             }
-            true
         });
         for message in self
             .messages
@@ -345,7 +349,12 @@ impl Vault {
         // Admission is serialized with revoke across all processes. A request already
         // handed to the network can still arrive after local retries are cancelled.
         if snapshot.message.is_none() || snapshot.dispatched {
-            return self.read(|s| Ok(s.outbox.contains_key(fingerprint)));
+            return self.read(|s| {
+                Ok(s.outbox.get(fingerprint).is_some_and(|q| {
+                    q.verification
+                        .is_none_or(|id| s.verified_endpoint(id, None, None).is_ok())
+                }))
+            });
         }
         self.write(|s| {
             if let Some(q) = s.outbox.get_mut(fingerprint) {
@@ -734,9 +743,9 @@ mod tests {
             pair(&a, r);
             pair(&b, r)
         });
-        let invitation = b.write(|s| s.intro_invite(aid, ids, "a")).unwrap();
+        let invitation = b.write(|s| s.intro_invite(aid, ids, "a", None)).unwrap();
         a.write(|s| {
-            s.intro_start(invitation["code"].as_str().unwrap(), "b", bid, ids)?;
+            s.intro_start(invitation["code"].as_str().unwrap(), "b", bid, ids, None)?;
             assert_eq!(s.outbox.len(), 4);
             s.revoke(bid)?;
             assert!(s.outbox.is_empty());

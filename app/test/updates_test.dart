@@ -27,6 +27,7 @@ void main() {
             return (op, [args = const <String, Object?>{}]) async =>
                 switch (op) {
                   'profile' => {'id': 'test', 'name': 'Me'},
+                  'verify_list' => {'outgoing': [], 'incoming': []},
                   'contacts' || 'introductions' || 'pair_resumable' => [],
                   'gateway_status' => {'running': false},
                   _ => throw StateError(op),

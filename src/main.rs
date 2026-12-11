@@ -1,8 +1,10 @@
+mod authority;
+
 use pairlink::{run_gateway, Bridge, Result, Vault};
 use serde_json::Value;
 use std::{
-    io::{self, Read, Write},
-    path::PathBuf,
+    io::{self, BufRead, Read, Write},
+    path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
@@ -10,6 +12,8 @@ const USAGE: &str = "Usage:
   pairlink mailbox <listen-address> <spool.sqlite>
   pairlink request <vault.sqlite> <private-key-file>   # JSON request on stdin
   pairlink pair-code <vault.sqlite> <private-key-file>
+  pairlink pair-direct <vault.sqlite> <private-key-file>
+  pairlink authority <vault.sqlite> <private-key-file> <directory.json> <relay-origin> [--once]
   pairlink gateway <vault.sqlite> <private-key-file> <service> <listen-address> <loopback-backend-address>
   pairlink fetch <vault.sqlite> <private-key-file> <peer-id> <service> <host:port> <path>
   pairlink bridge <vault.sqlite> <private-key-file> <token-file> <peer-id> <service> <host:port> <loopback-listen>";
@@ -43,6 +47,35 @@ fn open_vault(vault: &str, key_file: &str) -> Result<Vault> {
     Vault::open(vault, key.trim())
 }
 
+fn display_pair_code(result: &Value) -> Result<()> {
+    let code = result["code"]
+        .as_str()
+        .ok_or("could not read pairing code")?;
+    let image = qrcode::QrCode::new(code.as_bytes())?
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .module_dimensions(1, 1)
+        .build();
+    for line in image.lines() {
+        println!("\x1b[30;107m{line}\x1b[0m");
+    }
+    io::stdout().flush()?;
+    Ok(())
+}
+
+fn pair_direct(vault: &Vault) -> Result<()> {
+    eprintln!("Use a private terminal and a local QR reader. On the other device, scan this in-person offer.");
+    display_pair_code(&vault.request(&serde_json::json!({"op":"pair_start"}))?)?;
+    eprintln!("Read the other device's reply QR into this terminal and press Enter.");
+    let mut reply = Zeroizing::new(String::new());
+    io::stdin().lock().take(32_769).read_line(&mut reply)?;
+    if reply.len() > 32_768 {
+        return Err("pairing reply is too large".into());
+    }
+    let result = vault.request(&serde_json::json!({"op":"pair_finish","code":reply.trim()}))?;
+    eprintln!("Scan this final confirmation with the other device to finish pairing.");
+    display_pair_code(&result)
+}
+
 fn run() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
@@ -65,18 +98,16 @@ fn run() -> Result<()> {
         [command, vault, key] if command == "pair-code" => {
             let request = serde_json::json!({"op":"pair_start","mail":true});
             let result = open_vault(vault, key)?.request(&request)?;
-            let code = result["code"]
-                .as_str()
-                .ok_or("could not create pairing offer")?;
-            let qr = qrcode::QrCode::new(code.as_bytes())?;
-            let image = qr
-                .render::<qrcode::render::unicode::Dense1x2>()
-                .module_dimensions(1, 1)
-                .build();
-            for line in image.lines() {
-                println!("\x1b[30;107m{line}\x1b[0m");
-            }
-            Ok(())
+            display_pair_code(&result)
+        }
+        [command, vault, key] if command == "pair-direct" => pair_direct(&open_vault(vault, key)?),
+        [command, vault, key, directory, relay] if command == "authority" => {
+            authority::serve(open_vault(vault, key)?, Path::new(directory), relay, false)
+        }
+        [command, vault, key, directory, relay, flag]
+            if command == "authority" && flag == "--once" =>
+        {
+            authority::serve(open_vault(vault, key)?, Path::new(directory), relay, true)
         }
         [command, vault, key, service, listen, backend] if command == "gateway" => run_gateway(
             open_vault(vault, key)?,
