@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:code_assets/code_assets.dart';
 import 'package:hooks/hooks.dart';
 
+import 'native_header.dart';
+
 Future<void> main(List<String> args) => build(args, (input, output) async {
   if (!input.config.buildCodeAssets) return;
   final config = input.config.code;
@@ -30,9 +32,19 @@ Future<void> main(List<String> args) => build(args, (input, output) async {
   }
   final candidate = target.resolve(library);
   if (!File.fromUri(candidate).existsSync()) {
-    // Widget tests inject their own core. Each packaged integration build
-    // stages a real native library before invoking Flutter.
-    return;
+    throw StateError(
+      'Missing Pairlink native library for $platform-$architecture. '
+      'Stage it with scripts/stage_native.py before building or testing.',
+    );
+  }
+  if (!matchesTarget(
+    File.fromUri(candidate),
+    platform,
+    architecture.toString(),
+  )) {
+    throw StateError(
+      'Wrong native library format or architecture for $platform-$architecture.',
+    );
   }
   output.dependencies.add(candidate);
   output.assets.code.add(

@@ -1,4 +1,14 @@
-use mbedtls_rs_sys::*;
+#[allow(
+    non_camel_case_types,
+    non_upper_case_globals,
+    non_snake_case,
+    dead_code,
+    clippy::all
+)]
+mod native {
+    include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
+}
+use native::*;
 use std::{
     collections::{HashMap, hash_map::Entry},
     ffi::{c_int, c_void},
@@ -180,10 +190,6 @@ impl TlsStream {
                 mbedtls_ssl_conf_rng(&mut *stream.config, Some(fill_random), ptr::null_mut());
                 let ctx = ptr::from_mut(&mut *stream.context).cast();
                 if let Some(credential) = psk {
-                    mbedtls_ssl_conf_session_tickets(
-                        &mut *stream.config,
-                        MBEDTLS_SSL_SESSION_TICKETS_DISABLED as c_int,
-                    );
                     check(
                         mbedtls_ssl_conf_psk(
                             &mut *stream.config,
@@ -195,7 +201,6 @@ impl TlsStream {
                         "PSK configuration",
                     )?;
                 } else {
-                    mbedtls_ssl_conf_new_session_tickets(&mut *stream.config, 0);
                     mbedtls_ssl_conf_psk_cb(&mut *stream.config, Some(resolve_key), ctx);
                 }
                 check(
@@ -390,7 +395,7 @@ unsafe extern "C" fn fill_random(_ctx: *mut c_void, output: *mut u8, len: usize)
     let bytes = unsafe { std::slice::from_raw_parts_mut(output.cast::<MaybeUninit<u8>>(), len) };
     match getrandom::fill_uninit(bytes) {
         Ok(_) => 0,
-        Err(_) => MBEDTLS_ERR_CTR_DRBG_ENTROPY_SOURCE_FAILED,
+        Err(_) => MBEDTLS_ERR_SSL_INTERNAL_ERROR,
     }
 }
 

@@ -32,7 +32,7 @@ void main() {
             operations.add(operation);
             return switch (operation) {
               'profile' => {'id': 'device-id', 'name': 'This device'},
-              'contacts' || 'introductions' => [],
+              'contacts' || 'introductions' || 'pair_resumable' => [],
               'pair_start' => {'code': 'test fixture for a pairing offer'},
               _ => throw StateError(operation),
             };
@@ -76,6 +76,94 @@ void main() {
     expect(operations.where((op) => op == 'pair_start'), hasLength(1));
   });
 
+  testWidgets('Restores a final QR after restarting the app', (tester) async {
+    await tester.pumpWidget(
+      PairlinkApp(
+        openForTesting: () async {
+          return (op, [args = const <String, Object?>{}]) async => switch (op) {
+            'profile' => {'id': 'a', 'name': 'Me'},
+            'contacts' || 'introductions' => [],
+            'pair_resumable' => [
+              {'peer': 'b', 'peer_name': 'Peer'},
+            ],
+            'pair_resume' when args['peer'] == 'b' => {
+              'code': 'persisted-final-code',
+            },
+            _ => throw StateError(op),
+          };
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Pair in person'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Show confirmation for Peer'));
+    await tester.pumpAndSettle();
+    expect(find.byType(QrImageView), findsOneWidget);
+    expect(
+      find.text('Have the other device scan this confirmation.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+    'Sender approves the verified recipient and four local routes before sending',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(750, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const id = '0123456789abcdef0123456789abcdef';
+      final routes = [
+        for (var i = 1; i <= 4; i++)
+          {'name': 'Local contact $i', 'id': 'route-$i'},
+      ];
+      final starts = <Map<String, Object?>>[];
+      await tester.pumpWidget(
+        PairlinkApp(
+          openForTesting: () async {
+            return (op, [args = const <String, Object?>{}]) async {
+              if (op == 'intro_start') starts.add(args);
+              return switch (op) {
+                'profile' => {'id': 'a', 'name': 'Me'},
+                'contacts' || 'introductions' || 'pair_resumable' => [],
+                'intro_preview' when args['recipient'] == id => {
+                  'recipient': id,
+                  'routes': routes,
+                },
+                'intro_start' => {'carrier_accepted': 0, 'queued': 4},
+                _ => throw StateError(op),
+              };
+            };
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Get introduced'));
+      await tester.pumpAndSettle();
+      final fields = find.byType(TextField);
+      await tester.enterText(fields.at(2), 'Recipient');
+      await tester.enterText(fields.at(3), id);
+      await tester.tap(find.text('Import introduction invitation'));
+      await tester.pump();
+      tester
+          .state<NavigatorState>(find.byType(Navigator))
+          .pop('imported-invitation');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(starts, isEmpty);
+      expect(find.text('Local contact 4'), findsOneWidget);
+      await tester.tap(find.text('Approve four introducers'));
+      await tester.pumpAndSettle();
+      expect(starts.single['recipient'], id);
+      expect(starts.single['routes'], routes.map((r) => r['id']).toList());
+      expect(
+        find.text(
+          'Mailbox accepted 0 introduction packets. Queued on this device: 4.',
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
   testWidgets('A paired contact can send a message and call its service', (
     tester,
   ) async {
@@ -93,7 +181,7 @@ void main() {
               'contacts' => [
                 {'id': 'peer-id', 'name': 'Peer', 'provenance': 'direct'},
               ],
-              'introductions' || 'messages' => [],
+              'introductions' || 'messages' || 'pair_resumable' => [],
               'send' => {'id': 'message-id'},
               'service_get' => {'status': 200, 'body': 'ready'},
               _ => throw StateError(operation),

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart' show kReleaseMode;
 
 typedef _OpenNative = Pointer<Void> Function(Pointer<Utf8>, Pointer<Utf8>);
 typedef _CallNative = Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>);
@@ -87,7 +88,9 @@ class Core {
 void _serve((SendPort, String, String) setup) {
   final (ready, database, key) = setup;
   try {
-    final override = Platform.environment['PAIRLINK_LIBRARY'];
+    final override = kReleaseMode
+        ? null
+        : Platform.environment['PAIRLINK_LIBRARY'];
     final library = override == null || Platform.isAndroid || Platform.isIOS
         ? null
         : DynamicLibrary.open(override);

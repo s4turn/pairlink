@@ -13,6 +13,7 @@ import 'package:printing/printing.dart';
 
 import 'core.dart';
 import 'pairing_print.dart';
+import 'vault_lock.dart';
 
 const _vault = FlutterSecureStorage(
   aOptions: AndroidOptions(
@@ -80,6 +81,10 @@ class _PairlinkAppState extends State<PairlinkApp> {
           ? 'pairlink-development.vault'
           : 'pairlink.vault',
     );
+    return withVaultInitializationLock(database, () => _unlock(database));
+  }
+
+  Future<(CoreCall, String)> _unlock(String database) async {
     var key = await _readSetting(_vaultKeyName);
     if (key == null && Platform.isAndroid && await File(database).exists()) {
       // Preserve a vault created by an earlier Android pilot build.
@@ -231,6 +236,7 @@ class _WorkspaceState extends State<_Workspace> {
   Map<String, dynamic> _profile = {};
   List<Map<String, dynamic>> _contacts = [];
   List<Map<String, dynamic>> _introductions = [];
+  List<Map<String, dynamic>> _resumable = [];
   List<Map<String, dynamic>> _messages = [];
   Map<String, dynamic> _gateway = {};
   _Section _section = _Section.contacts;
@@ -252,6 +258,7 @@ class _WorkspaceState extends State<_Workspace> {
   final _senderId = TextEditingController();
   final _senderName = TextEditingController();
   final _recipientName = TextEditingController();
+  final _recipientId = TextEditingController();
   final _gatewayListen = TextEditingController(text: '127.0.0.1:7443');
   final _gatewayBackend = TextEditingController(text: '127.0.0.1:8080');
   final _gatewayService = TextEditingController();
@@ -289,6 +296,7 @@ class _WorkspaceState extends State<_Workspace> {
       _senderId,
       _senderName,
       _recipientName,
+      _recipientId,
       _gatewayListen,
       _gatewayBackend,
       _gatewayService,
@@ -302,6 +310,7 @@ class _WorkspaceState extends State<_Workspace> {
     final profile = _record(await widget.call('profile'));
     final contacts = _rows(await widget.call('contacts'));
     final introductions = _rows(await widget.call('introductions'));
+    final resumable = _rows(await widget.call('pair_resumable'));
     final gateway = _desktop && widget.persistSettings
         ? _record(await widget.call('gateway_status'))
         : <String, dynamic>{};
@@ -314,6 +323,7 @@ class _WorkspaceState extends State<_Workspace> {
       _profile = profile;
       _contacts = contacts;
       _introductions = introductions;
+      _resumable = resumable;
       _messages = messages;
       _gateway = gateway;
     });
@@ -373,9 +383,11 @@ class _WorkspaceState extends State<_Workspace> {
       }
       final result = _record(await widget.call(operation, arguments));
       _code = result['code'] as String?;
-      _pairStep = next;
+      _pairStep = result['stage'] == 'reply' ? _PairStep.reply : next;
       if (operation == 'pair_reply_mail') {
-        _notice = 'Reply sent. Refresh the mailbox on both devices to finish.';
+        _notice = (result['carrier_accepted'] as int? ?? 0) > 0
+            ? 'Reply accepted by the mailbox. Refresh both devices to finish.'
+            : 'Reply queued on this device. Refresh to retry.';
       } else {
         _notice = '${result['peer_name'] ?? 'Peer'}';
       }
@@ -527,9 +539,11 @@ class _WorkspaceState extends State<_Workspace> {
 
   Future<void> _startIntroduction() async {
     final name = _recipientName.text.trim();
-    if (name.isEmpty) {
+    final recipient = _recipientId.text.trim().toLowerCase();
+    if (name.isEmpty || !RegExp(r'^[0-9a-f]{32}$').hasMatch(recipient)) {
       setState(() {
-        _notice = 'Enter a name for the intended recipient.';
+        _notice =
+            'Enter the recipient’s name and independently verified device ID.';
         _error = true;
       });
       return;
@@ -537,14 +551,67 @@ class _WorkspaceState extends State<_Workspace> {
     final code = await _readCode('Import an introduction invitation');
     if (code == null || !mounted) return;
     await _run(() async {
+      final preview = _record(
+        await widget.call('intro_preview', {
+          'code': code,
+          'recipient': recipient,
+        }),
+      );
+      final routes = _rows(preview['routes']);
+      if (!mounted) return;
+      final approved = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text('Introduce me to $name'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SelectableText(recipient),
+                const SizedBox(height: 12),
+                const Text(
+                  'Confirm these are four independently controlled contacts you trust to identify the recipient.',
+                ),
+                for (final route in routes)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(route['name'] as String),
+                    subtitle: SelectableText(route['id'] as String),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Approve four introducers'),
+            ),
+          ],
+        ),
+      );
+      if (approved != true || !mounted) return;
       final result = _record(
         await widget.call('intro_start', {
           'code': code,
+          'recipient': recipient,
           'name': name,
+          'routes': [for (final route in routes) route['id']],
           'relay': _configuredRelay(),
         }),
       );
-      _notice = 'Sent to ${result['sent'] ?? 0} introducers.';
+      if (result['waiting_for_peer'] == true) {
+        _notice = 'An introduction is already in progress. Refresh both devices to finish.';
+      } else {
+        final accepted = result['carrier_accepted'] as int? ?? 0;
+        final pending = result['queued'] as int? ?? 0;
+        _notice =
+            'Mailbox accepted $accepted introduction packets. Queued on this device: $pending.';
+      }
     });
   }
 
@@ -788,6 +855,7 @@ class _WorkspaceState extends State<_Workspace> {
   String _provenance(Object? raw) => switch (raw) {
     'direct' || 'physical' || 'qr' => 'Paired in person',
     'single_scan' => 'Paired by private scan',
+    'legacy_introduced' => 'New introduction required',
     'introduced' || 'introduction' => 'Introduced',
     String value when value.isNotEmpty => value,
     _ => 'Paired contact',
@@ -804,7 +872,7 @@ class _WorkspaceState extends State<_Workspace> {
     ),
     _title(
       contact['name'] as String? ?? 'Contact',
-      _provenance(contact['provenance']),
+      "${_provenance(contact['provenance'])} · ${contact['id']}",
     ),
     Align(
       alignment: Alignment.centerLeft,
@@ -828,7 +896,12 @@ class _WorkspaceState extends State<_Workspace> {
       ),
     ),
     const SizedBox(height: 16),
-    if (_serviceMode) ...[
+    if (contact['provenance'] == 'legacy_introduced') ...[
+      const Text(
+        'This earlier introduction needs a fresh identity check. Forget the contact, then pair again or use a new invitation with their independently verified device ID.',
+      ),
+      for (final message in _messages) _messageBubble(message),
+    ] else if (_serviceMode) ...[
       _panel([
         _field(
           _serviceName,
@@ -910,9 +983,14 @@ class _WorkspaceState extends State<_Workspace> {
   Widget _messageBubble(Map<String, dynamic> message) {
     final outgoing = message['outgoing'] == true;
     final state = switch (message['status']) {
-      'accepted' || 'sent' => 'Accepted by mailbox',
+      'carrier_accepted' || 'accepted' || 'sent' => 'Accepted by mailbox',
       'acknowledged' || 'delivered' => 'Acknowledged by recipient',
       'queued' => 'Queued on this device',
+      'expired' => 'Expired without a delivery receipt',
+      'cancelled' => 'Cancelled when the contact was forgotten',
+      'delivery_unconfirmed' => 'Contact forgotten before delivery was confirmed',
+      'delivery_unknown' =>
+        'Earlier build: delivery unconfirmed. Resend if needed.',
       _ => '',
     };
     return Align(
@@ -966,6 +1044,33 @@ class _WorkspaceState extends State<_Workspace> {
               child: Text(
                 'Pairing step complete. Check Contacts or refresh the mailbox.',
               ),
+            ),
+          for (final item in _resumable)
+            OutlinedButton(
+              onPressed: _busy
+                  ? null
+                  : () => _run(() async {
+                      final result = _record(
+                        await widget.call('pair_resume', {
+                          if (item['peer'] != null)
+                            'peer': item['peer']
+                          else
+                            'session': item['session'],
+                        }),
+                      );
+                      _code = result['code'] as String;
+                      _pairStep = switch (result['stage']) {
+                        'reply' => _PairStep.reply,
+                        'offer' => _PairStep.offer,
+                        'mail_offer' => _PairStep.mailOffer,
+                        _ => _PairStep.finalCode,
+                      };
+                    }),
+              child: Text(switch (item['stage']) {
+                'offer' || 'mail_offer' => 'Resume pairing offer',
+                'reply' => 'Show reply for ${item['peer_name']}',
+                _ => 'Show confirmation for ${item['peer_name']}',
+              }),
             ),
           FilledButton.icon(
             onPressed: _busy ? null : _createOffer,
@@ -1077,6 +1182,16 @@ class _WorkspaceState extends State<_Workspace> {
     },
   );
 
+  String _introductionStatus(Map<String, dynamic> item) {
+    final status = (item['status'] as String).replaceAll('_', ' ');
+    final seconds = item['expires'];
+    if (seconds is! int) return status;
+    final end = DateTime.fromMillisecondsSinceEpoch(seconds * 1000);
+    final format = MaterialLocalizations.of(context);
+    return '$status · expires ${format.formatShortDate(end)} '
+        '${format.formatTimeOfDay(TimeOfDay.fromDateTime(end))}';
+  }
+
   Widget _introducePage() => _scroll([
     _title(
       'Introductions',
@@ -1088,7 +1203,11 @@ class _WorkspaceState extends State<_Workspace> {
         style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
       ),
       const SizedBox(height: 12),
-      _field(_senderId, 'Sender’s device ID'),
+      _field(
+        _senderId,
+        'Verified sender device ID',
+        hint: 'Confirm this ID through a trusted channel.',
+      ),
       _field(_senderName, 'Name of the sender'),
       const Text('Choose four directly paired introducers.'),
       for (final contact in _contacts.where(
@@ -1097,6 +1216,7 @@ class _WorkspaceState extends State<_Workspace> {
         CheckboxListTile(
           contentPadding: EdgeInsets.zero,
           title: Text(contact['name'] as String? ?? 'Contact'),
+          subtitle: Text(contact['id'] as String),
           value: _routes.contains(contact['id']),
           onChanged: _busy
               ? null
@@ -1129,6 +1249,11 @@ class _WorkspaceState extends State<_Workspace> {
       ),
       const SizedBox(height: 12),
       _field(_recipientName, 'Name of the recipient'),
+      _field(
+        _recipientId,
+        'Verified recipient device ID',
+        hint: 'Confirm this ID separately from the invitation.',
+      ),
       OutlinedButton(
         onPressed: _busy ? null : _startIntroduction,
         child: const Text('Import introduction invitation'),
@@ -1143,7 +1268,11 @@ class _WorkspaceState extends State<_Workspace> {
       for (final item in _introductions)
         ListTile(
           title: Text('${item['sender_name']} to ${item['recipient_name']}'),
-          subtitle: Text('${item['status']}'),
+          subtitle: item['status'] == 'forwardable'
+              ? SelectableText(
+                  'From ${item['sender_id']}\nTo ${item['recipient_id']}',
+                )
+              : Text(_introductionStatus(item)),
           trailing: item['status'] == 'forwardable'
               ? OutlinedButton(
                   onPressed: _busy

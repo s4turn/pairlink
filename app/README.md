@@ -20,8 +20,11 @@ for the native host target, which needs to be installed in Rustup. Install
 the platform development dependencies needed by Flutter and the Rust TLS
 library. On Linux, the secure storage plugin uses a Secret Service daemon
 and needs its development dependencies when building. The printing plugin
-uses GTK 3 Unix printing headers on Linux and downloads a PDFium binary
-at build time on Windows and Linux.
+uses GTK 3 Unix printing headers on Linux. On Windows and Linux, printing
+5.15.1 downloads a PDFium binary from the Chromium 5200 release by default
+and loads its CMake configuration. The plugin accepts a release version and
+architecture but does not verify the archive digest. These desktop builds
+therefore also depend on the integrity of the upstream release assets.
 
 On macOS, `flutter build macos --debug` produces the local app bundle under
 `build/macos/Build/Products/Debug/`. Debug/profile builds use a distinct
@@ -59,16 +62,43 @@ flutter run -d <device>
 ```
 
 Stage every architecture an app archive will actually ship. For an ARM64-only
-APK use `flutter build apk --target-platform android-arm64` after staging that
+development APK use `flutter build apk --debug --target-platform android-arm64` after staging that
 library. Use a real phone for the built-in camera workflow. Devices without a
 supported scanner can display a private offer for a phone to scan and finish
 through the same configured mailbox. The private offer must stay unread by a
 third party in that flow.
 
+## Distribution
+
+A release build requires your upload or release key. Set
+`PAIRLINK_ANDROID_KEY_PROPERTIES` to a private properties file, or use
+`android/key.properties` (Git-ignored). Supply `storeFile`, `storePassword`,
+`keyAlias`, `keyPassword`, and `certificateSha256`. Relative keystore paths
+are relative to the properties file. Obtain the expected SHA-256 fingerprint
+from your signing records. The release task rejects Android debug certificates.
+Rebuild the Rust release targets from the intended checkout before packaging.
+Put the Android NDK's `llvm-strip` on PATH or pass its path with `--llvm-strip`.
+The verifier compares each packaged core with the Cargo release output after
+applying the same stripping step as Android Gradle.
+
+```sh
+flutter build apk --release --target-platform android-arm64
+python3 scripts/verify_apk.py build/app/outputs/flutter-apk/app-release.apk "$EXPECTED_CERT_SHA256" --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+```
+
+The native hook checks every requested target and architecture, including for
+tests. macOS universal builds require both macOS Rust slices. Build Apple apps
+outside file-synced directories. To move a verified local macOS bundle through a
+synced folder, archive it first from the clean build directory:
+
+```sh
+codesign --verify --deep --strict pairlink.app
+ditto -c -k --keepParent --norsrc --noextattr pairlink.app Pairlink-macOS.zip
+```
+
 ## Verification
 
-Run `flutter analyze` and `flutter test` to exercise the user interface
-without device SDKs or a compiled native library. The repository's root
+Stage the host Rust library first. Run `flutter analyze` and `flutter test` to exercise the user interface. The repository's root
 README documents local mailbox and service setup.
 
 A staged host library enables the native smoke test. It pairs two temporary
@@ -77,6 +107,7 @@ then retrieves HTTP over TLS-PSK and verifies revocation.
 
 ```sh
 PAIRLINK_TEST_FFI=1 flutter test
+dart test/vault_lock_process.dart
 ```
 
 In the desktop app, **Device → Host a service** opens a TLS 1.3 PSK listener

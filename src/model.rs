@@ -31,7 +31,21 @@ impl Drop for Contact {
 pub(crate) enum Provenance {
     Physical,
     SingleScan,
+    #[serde(rename = "introduced")]
+    LegacyIntroduced,
+    #[serde(rename = "introduced_v2")]
     Introduced,
+}
+
+impl Provenance {
+    pub fn display(self) -> &'static str {
+        match self {
+            Self::Physical => "physical",
+            Self::SingleScan => "single_scan",
+            Self::LegacyIntroduced => "legacy_introduced",
+            Self::Introduced => "introduced",
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -74,12 +88,32 @@ pub(crate) struct Confirm {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PendingPair {
+    #[serde(default)]
+    pub reply_code: Option<String>,
     pub expires: u64,
     pub contact: Contact,
 }
 
 #[derive(Serialize, Deserialize)]
+pub(crate) struct OutgoingIntro {
+    #[serde(default)]
+    pub routes: [Id; 4],
+    pub expires: u64,
+    pub contact: Contact,
+    #[serde(default)]
+    pub version: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SavedConfirmation {
+    pub expires: u64,
+    pub code: String,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Invitation {
+    #[serde(default)]
+    pub version: u8,
     pub roster: Roster,
     pub expires: u64,
 }
@@ -89,6 +123,14 @@ pub(crate) struct IncomingIntro {
     pub invitation: Invitation,
     pub name: String,
     pub packets: Vec<Packet>,
+    #[serde(default)]
+    pub candidate: Option<Key>,
+}
+
+impl Drop for IncomingIntro {
+    fn drop(&mut self) {
+        self.candidate.zeroize();
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -113,6 +155,11 @@ pub struct Envelope {
     pub(crate) to: Id,
     pub(crate) bootstrap: Option<Id>,
     pub(crate) data: Vec<u8>,
+    // Stored only in the encrypted local vault. The carrier writes a separate sealed format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mail_route: Option<crate::mailbox::MailRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prepared: Option<crate::mailbox::PreparedMail>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -121,17 +168,33 @@ pub(crate) struct Queued {
     pub message: Option<String>,
     pub at: u64,
     pub carriers: Vec<String>,
+    #[serde(default)]
+    pub retries: BTreeMap<String, Retry>,
+    #[serde(default)]
+    pub receipt_only: bool,
+    #[serde(default)]
+    pub dispatched: bool,
+    #[serde(default)]
+    pub expires: Option<u64>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Retry {
+    pub attempts: u8,
+    pub next: u64,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Payload {
     Text { id: Id, text: String },
     Ack { id: Id },
+    Receipt { packet: String },
     PairReply(Reply),
     PairConfirm(Confirm),
     Introduce { packet: Packet, expires: u64 },
     Forward { packet: Packet, expires: u64 },
     IntroAck { session: Id },
+    IntroCommit { session: Id },
 }
 
 impl Envelope {
@@ -163,12 +226,16 @@ impl Envelope {
         let key = derive(root, "mail envelope", &header)?;
         let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(payload)?);
         let data = seal(&key, &serde_json::to_vec(&header)?, &plaintext)?;
-        Ok(Self {
+        let mut envelope = Self {
             from,
             to,
             bootstrap,
             data,
-        })
+            mail_route: Some(crate::mailbox::MailRoute::derive(root, to, bootstrap)?),
+            prepared: None,
+        };
+        envelope.prepare_mail(crate::now() / crate::protocol::MAIL_TTL)?;
+        Ok(envelope)
     }
 
     pub(crate) fn decrypt(&self, root: &Key) -> Result<Payload> {
@@ -182,17 +249,31 @@ impl Envelope {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct State {
     pub profile: Profile,
+    #[serde(default)]
+    pub identity_version: u8,
     pub contacts: BTreeMap<String, Contact>,
     pub offers: BTreeMap<String, Offer>,
     pub pending_pairs: BTreeMap<String, PendingPair>,
+    #[serde(default)]
+    pub confirmations: BTreeMap<String, SavedConfirmation>,
     pub incoming: BTreeMap<String, IncomingIntro>,
-    pub outgoing: BTreeMap<String, PendingPair>,
+    pub outgoing: BTreeMap<String, OutgoingIntro>,
     pub forwards: BTreeMap<String, Forward>,
     pub grants: BTreeMap<String, Vec<String>>,
     pub messages: Vec<Message>,
     pub outbox: BTreeMap<String, Queued>,
+    #[serde(default)]
+    pub delivery_version: u8,
+    #[serde(default)]
+    pub delivery_receipts: BTreeMap<String, (u64, Envelope)>,
+    #[serde(default)]
+    pub legacy_seen: std::collections::BTreeSet<String>,
     pub seen: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub poll_offsets: BTreeMap<String, String>,
     pub cursors: BTreeMap<String, (String, i64)>,
+    #[serde(default)]
+    pub waiting_inbox: std::collections::BTreeSet<String>,
     pub inbox: BTreeMap<String, (u64, Envelope)>,
 }
 
@@ -203,17 +284,24 @@ impl State {
                 id: random()?,
                 name: "This device".into(),
             },
+            identity_version: 2,
             contacts: BTreeMap::new(),
             offers: BTreeMap::new(),
             pending_pairs: BTreeMap::new(),
+            confirmations: BTreeMap::new(),
             incoming: BTreeMap::new(),
             outgoing: BTreeMap::new(),
             forwards: BTreeMap::new(),
             grants: BTreeMap::new(),
             messages: vec![],
             outbox: BTreeMap::new(),
+            delivery_version: 2,
+            delivery_receipts: BTreeMap::new(),
+            legacy_seen: Default::default(),
             seen: BTreeMap::new(),
             cursors: BTreeMap::new(),
+            poll_offsets: BTreeMap::new(),
+            waiting_inbox: Default::default(),
             inbox: BTreeMap::new(),
         })
     }

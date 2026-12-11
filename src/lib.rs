@@ -1,6 +1,8 @@
 mod bridge;
 mod crypto;
+mod delivery;
 mod host;
+mod mailbox;
 mod model;
 mod protocol;
 mod relay;
@@ -12,7 +14,7 @@ pub use relay::{announce, Relay};
 use crate::{
     crypto::{derive, open, seal, Id, Key},
     model::State,
-    protocol::{routes, valid_name, ContactView, MAIL_TTL},
+    protocol::{routes, valid_name, ContactView},
     relay::Carrier,
 };
 use pairlink_transport::Credential;
@@ -92,6 +94,7 @@ impl Vault {
         let mut connection = self.connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut state = self.state(&tx)?;
+        state.upgrade_delivery()?;
         state.expire();
         let result = work(&mut state)?;
         let bytes = Zeroizing::new(serde_json::to_vec(&state)?);
@@ -120,7 +123,7 @@ impl Vault {
                     .map(|(id, p)| ContactView {
                         id: id.to_owned(),
                         name: &p.profile.name,
-                        provenance: p.provenance
+                        provenance: p.provenance.display()
                     })
                     .collect::<Vec<_>>()))
             }),
@@ -130,12 +133,20 @@ impl Vault {
             }
             "pair_reply" => self.write(|s| s.pair_reply(text("code")?, false)),
             "pair_finish" => self.write(|s| s.pair_finish(text("code")?)),
+            "pair_resumable" => self.read(|s| Ok(s.pair_resumable())),
+            "pair_resume" => self.read(|s| match (request.get("session"), request.get("peer")) {
+                (Some(_), None) => s.resume_offer(id("session")?),
+                (None, Some(_)) => s.pair_resume(id("peer")?),
+                _ => Err(
+                    "provide a session for an offer or a peer for a reply or confirmation".into(),
+                ),
+            }),
             "pair_confirm" => self.write(|s| s.pair_confirm(text("code")?)),
             "pair_reply_mail" => {
                 self.queue_and_flush(text("relay")?, |s| s.pair_reply(text("code")?, true))
             }
             "send" => self.queue_and_flush(text("relay")?, |s| s.send(id("peer")?, text("text")?)),
-            "messages" => self.read(|s| {
+            "messages" => self.write(|s| {
                 let peer = id("peer")?;
                 Ok(json!(s
                     .messages
@@ -148,8 +159,15 @@ impl Vault {
                 let route_ids = serde_json::from_value::<Vec<String>>(request["routes"].clone())?;
                 self.write(|s| s.intro_invite(id("sender")?, routes(&route_ids)?, text("name")?))
             }
+            "intro_preview" => self.read(|s| s.intro_preview(text("code")?, id("recipient")?)),
             "intro_start" => self.queue_and_flush(text("relay")?, |s| {
-                s.intro_start(text("code")?, text("name")?)
+                let route_ids = serde_json::from_value::<Vec<String>>(request["routes"].clone())?;
+                s.intro_start(
+                    text("code")?,
+                    text("name")?,
+                    id("recipient")?,
+                    routes(&route_ids)?,
+                )
             }),
             "intro_forward" => {
                 self.queue_and_flush(text("relay")?, |s| s.intro_forward(id("session")?))
@@ -226,163 +244,6 @@ impl Vault {
         }
     }
 
-    fn queue_and_flush(
-        &self,
-        origin: &str,
-        action: impl FnOnce(&mut State) -> Result<Value>,
-    ) -> Result<Value> {
-        let carriers = carriers(origin)?;
-        let mut result = self.write(action)?;
-        let (sent, pending) = self.flush(&carriers)?;
-        result["carrier_accepted"] = json!(sent);
-        result["queued"] = json!(pending);
-        Ok(result)
-    }
-
-    fn flush(&self, carriers: &[Carrier]) -> Result<(usize, usize)> {
-        let outbox = self.read(|s| Ok(s.outbox.clone()))?;
-        let mut accepted = vec![];
-        let count = outbox.len();
-        for (fingerprint, pending) in outbox {
-            let mut posted = pending.carriers;
-            let mut changed = false;
-            for carrier in carriers {
-                if !posted.contains(&carrier.url) && carrier.post(&pending.envelope).is_ok() {
-                    posted.push(carrier.url.clone());
-                    changed = true;
-                }
-            }
-            let complete = carriers.iter().all(|carrier| posted.contains(&carrier.url));
-            if changed || complete {
-                accepted.push((fingerprint, pending.message, posted, complete));
-            }
-        }
-        let complete_count = accepted.iter().filter(|(_, _, _, done)| *done).count();
-        if !accepted.is_empty() {
-            self.write(|s| {
-                for (fingerprint, message, posted, complete) in &accepted {
-                    if *complete {
-                        s.outbox.remove(fingerprint);
-                    } else if let Some(pending) = s.outbox.get_mut(fingerprint) {
-                        for url in posted {
-                            if !pending.carriers.contains(url) {
-                                pending.carriers.push(url.clone());
-                            }
-                        }
-                    }
-                    if let Some(m) = s
-                        .messages
-                        .iter_mut()
-                        .find(|m| Some(&m.id) == message.as_ref() && m.outgoing)
-                    {
-                        if m.status == "queued" {
-                            m.status = "carrier_accepted".into();
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-        }
-        Ok((accepted.len(), count - complete_count))
-    }
-
-    fn sync(&self, origin: &str) -> Result<Value> {
-        let carriers = carriers(origin)?;
-        let to = self.read(|s| Ok(s.profile.id))?;
-        let (_, mut queued) = self.flush(&carriers)?;
-        let mut errors = 0;
-        let mut received = 0;
-        for carrier in &carriers {
-            for _ in 0..8 {
-                let (generation, after) =
-                    self.read(|s| Ok(s.cursors.get(&carrier.url).cloned().unwrap_or_default()))?;
-                let page = match carrier.fetch(to, after, &generation) {
-                    Ok(page) => page,
-                    Err(_) => {
-                        errors += 1;
-                        break;
-                    }
-                };
-                if page.entries.is_empty() {
-                    break;
-                }
-                let last = page.entries.last().expect("nonempty page").0;
-                self.write(|s| {
-                    if s.cursors.get(&carrier.url).cloned().unwrap_or_default()
-                        != (generation.clone(), after)
-                    {
-                        return Ok(());
-                    }
-                    for (_, envelope) in &page.entries {
-                        if envelope.to != to {
-                            continue;
-                        }
-                        let key = envelope.fingerprint();
-                        if !s.seen.contains_key(&key) {
-                            s.inbox
-                                .entry(key)
-                                .or_insert_with(|| (now(), envelope.clone()));
-                        }
-                    }
-                    s.cursors
-                        .insert(carrier.url.clone(), (page.generation.clone(), last));
-                    Ok(())
-                })?;
-                received += self.drain()?;
-            }
-        }
-        received += self.drain()?;
-        if received > 0 {
-            queued = self.flush(&carriers)?.1;
-        }
-        if received == 0 && errors == carriers.len() {
-            return Err("could not reach any configured mailbox; queued packets are kept".into());
-        }
-        Ok(json!({"received":received,"queued":queued,"unavailable_carriers":errors}))
-    }
-
-    fn drain(&self) -> Result<usize> {
-        let mut applied = 0;
-        for _ in 0..3 {
-            let inbox = self.read(|s| Ok(s.inbox.clone()))?;
-            let before = applied;
-            for (fingerprint, (_, envelope)) in inbox {
-                let result = self.write(|s| {
-                    if s.inbox.contains_key(&fingerprint) {
-                        s.receive(&envelope)?;
-                        s.inbox.remove(&fingerprint);
-                        Ok(true)
-                    } else {
-                        Ok(false)
-                    }
-                });
-                if matches!(result, Ok(true)) {
-                    applied += 1;
-                }
-            }
-            if before == applied {
-                break;
-            }
-        }
-        self.write(|s| {
-            s.inbox
-                .retain(|_, (at, _)| at.saturating_add(MAIL_TTL) >= now());
-            if s.inbox.len() > MAX_INBOX {
-                let mut sorted = s
-                    .inbox
-                    .iter()
-                    .map(|(key, (at, _))| (*at, key.clone()))
-                    .collect::<Vec<_>>();
-                sorted.sort_unstable();
-                for (_, key) in sorted.iter().take(sorted.len() - MAX_INBOX) {
-                    s.inbox.remove(key);
-                }
-            }
-            Ok(())
-        })?;
-        Ok(applied)
-    }
-
     pub fn fetch_service(
         &self,
         peer: &str,
@@ -414,10 +275,11 @@ impl Vault {
         self.read(|s| {
             s.contacts
                 .iter()
-                .filter(|(id, _)| {
-                    s.grants
-                        .get(*id)
-                        .is_some_and(|list| list.iter().any(|grant| service == grant))
+                .filter(|(id, peer)| {
+                    peer.provenance != model::Provenance::LegacyIntroduced
+                        && s.grants
+                            .get(*id)
+                            .is_some_and(|list| list.iter().any(|grant| service == grant))
                 })
                 .map(|(_, peer)| {
                     service_credential(&peer.root, peer.profile.id, s.profile.id, service)
