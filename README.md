@@ -1,5 +1,7 @@
 # Pairlink
 
+100% vibe code
+
 Pairlink pairs devices through private QR exchanges or four common introducers. Paired devices can send encrypted messages through a mailbox and make authenticated HTTP requests to services running behind a symmetric-only TLS 1.3 gateway.
 
 ## Update Pairlink
