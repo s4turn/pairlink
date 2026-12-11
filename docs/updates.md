@@ -9,7 +9,7 @@ Open **Device → View latest release** and sign in to GitHub with the invited a
 | iPhone | Install an update through the same Apple distribution channel that supplied the installed app. For a local Xcode installation, rebuild from the release tag with the same team, bundle ID and Keychain access. The pilot GitHub release has no installable iPhone package. |
 | Windows or Linux | Build the tagged desktop app as described below. Use the same OS account and secure-storage configuration to open the existing vault. |
 
-After updating, open **Device** and check that your device ID matches the previous installation. Your existing contacts should still be visible. If upgrading from the first pilot, see the [contact and relay migration instructions](../README.md#upgrading-from-the-first-pilot).
+After updating, open **Device** and check that your device ID matches the previous installation. Your existing contacts should still be visible. Software distribution in this pilot trusts the GitHub repository, its publisher account and HTTPS. In particular, an ad hoc macOS signature checks bundle integrity and supplies no independent publisher identity. If upgrading from the first pilot, see the [contact and relay migration instructions](../README.md#upgrading-from-the-first-pilot).
 
 For a notification when a new version is ready, subscribe to releases in the repository's **Watch → Custom** menu. [GitHub release notifications](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
 
