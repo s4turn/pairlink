@@ -18,7 +18,6 @@ const _vault = FlutterSecureStorage(
   aOptions: AndroidOptions(
     keyCipherAlgorithm: KeyCipherAlgorithm.AES_GCM_NoPadding,
     resetOnError: false,
-    migrateOnAlgorithmChange: false,
   ),
   iOptions: IOSOptions(
     accessibility: KeychainAccessibility.unlocked_this_device,
@@ -32,6 +31,16 @@ const _vault = FlutterSecureStorage(
     usesDataProtectionKeychain: kReleaseMode,
   ),
 );
+const _androidVault = MethodChannel('org.pairlink/vault');
+
+Future<String?> _readSetting(String key) => Platform.isAndroid
+    ? _androidVault.invokeMethod<String>('read', {'key': key})
+    : _vault.read(key: key);
+
+Future<void> _writeSetting(String key, String value) => Platform.isAndroid
+    ? _androidVault.invokeMethod<void>('write', {'key': key, 'value': value})
+    : _vault.write(key: key, value: value);
+
 const _vaultKeyName = 'local-vault-key-v1';
 const _relayKeyName = 'relay-address-v1';
 const _paper = Color(0xfff3f6f1);
@@ -71,7 +80,16 @@ class _PairlinkAppState extends State<PairlinkApp> {
           ? 'pairlink-development.vault'
           : 'pairlink.vault',
     );
-    var key = await _vault.read(key: _vaultKeyName);
+    var key = await _readSetting(_vaultKeyName);
+    if (key == null && Platform.isAndroid && await File(database).exists()) {
+      // Preserve a vault created by an earlier Android pilot build.
+      key = await _vault.read(key: _vaultKeyName);
+      if (key != null) {
+        final relay = await _vault.read(key: _relayKeyName);
+        if (relay != null) await _writeSetting(_relayKeyName, relay);
+        await _writeSetting(_vaultKeyName, key);
+      }
+    }
     if (key == null) {
       if (await File(database).exists()) {
         throw CoreException('The key for this device vault is unavailable.');
@@ -81,9 +99,9 @@ class _PairlinkAppState extends State<PairlinkApp> {
         32,
         (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
       ).join();
-      await _vault.write(key: _vaultKeyName, value: key);
+      await _writeSetting(_vaultKeyName, key);
     }
-    final relay = await _vault.read(key: _relayKeyName);
+    final relay = await _readSetting(_relayKeyName);
     final core = await Core.open(database, key);
     if (!mounted) {
       core.close();
@@ -489,7 +507,7 @@ class _WorkspaceState extends State<_Workspace> {
     final relay = normalized;
     await widget.call('profile_set', {'name': _deviceName.text.trim()});
     if (widget.persistSettings) {
-      await _vault.write(key: _relayKeyName, value: relay);
+      await _writeSetting(_relayKeyName, relay);
     }
     _relay = relay;
     _notice = 'Device settings saved.';
