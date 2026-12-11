@@ -13,6 +13,7 @@ import 'package:printing/printing.dart';
 
 import 'core.dart';
 import 'pairing_print.dart';
+import 'updates.dart';
 import 'vault_lock.dart';
 
 const _vault = FlutterSecureStorage(
@@ -159,23 +160,28 @@ class _PairlinkAppState extends State<PairlinkApp> {
           if (snapshot.hasError) {
             return Scaffold(
               body: Center(
-                child: Padding(
+                child: SingleChildScrollView(
                   padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Text(
-                        'Could not load Pairlink',
-                        style: TextStyle(fontSize: 24),
-                      ),
-                      const SizedBox(height: 12),
-                      Text(snapshot.error.toString()),
-                      const SizedBox(height: 16),
-                      FilledButton(
-                        onPressed: () => setState(() => _startup = _open()),
-                        child: const Text('Retry'),
-                      ),
-                    ],
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 480),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text(
+                          'Could not load Pairlink',
+                          style: TextStyle(fontSize: 24),
+                        ),
+                        const SizedBox(height: 12),
+                        Text(snapshot.error.toString()),
+                        const SizedBox(height: 16),
+                        FilledButton(
+                          onPressed: () => setState(() => _startup = _open()),
+                          child: const Text('Retry'),
+                        ),
+                        const Divider(height: 32),
+                        const UpdateControls(),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -988,7 +994,8 @@ class _WorkspaceState extends State<_Workspace> {
       'queued' => 'Queued on this device',
       'expired' => 'Expired without a delivery receipt',
       'cancelled' => 'Cancelled when the contact was forgotten',
-      'delivery_unconfirmed' => 'Contact forgotten before delivery was confirmed',
+      'delivery_unconfirmed' =>
+        'Contact forgotten before delivery was confirmed',
       'delivery_unknown' =>
         'Earlier build: delivery unconfirmed. Resend if needed.',
       _ => '',
@@ -1323,6 +1330,8 @@ class _WorkspaceState extends State<_Workspace> {
         child: const Text('Save device settings'),
       ),
     ]),
+    const SizedBox(height: 14),
+    _panel([const UpdateControls()]),
     if (_desktop) ...[const SizedBox(height: 14), _gatewayPanel()],
   ]);
 

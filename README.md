@@ -2,6 +2,14 @@
 
 Pairlink pairs devices through private QR exchanges or four common introducers. Paired devices can send encrypted messages through a mailbox and make authenticated HTTP requests to services running behind a symmetric-only TLS 1.3 gateway.
 
+## Update Pairlink
+
+Open **Device → Updates → View latest release** in Pairlink 0.2.1 or later. On an older build, open the [latest private pilot release](https://github.com/s4turn/pairlink/releases/latest) in a browser signed in with your invited GitHub account.
+
+On Android ARM64, install the new pilot APK over the current app. On an Apple Silicon Mac, quit Pairlink and replace the app with the new pilot copy. Both flows keep the vault on your device. iPhone installation requires an Apple-signed build. The [update guide](docs/updates.md) covers desktop source builds and headless relays.
+
+Pilot updates trust the private GitHub repository and its release maintainers. Android also checks that the update signer matches the installed pilot. The Mac pilot uses an ad-hoc signature and has no Apple-verified publisher identity. Pairlink's communication protocol uses the keys exchanged with contacts.
+
 ## Build
 
 The Rust workspace includes the native core, introduction protocol, transport and command-line tools. Install Rust 1.99, a native C compiler and libclang. See the [Flutter client build instructions](app/README.md) for iPhone, Android, macOS, Windows and Linux.

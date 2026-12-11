@@ -1,7 +1,7 @@
 name: pairlink
 description: Pair devices and communicate using pre-shared keys.
 publish_to: none
-version: 0.2.0+2
+version: 0.2.1+3
 
 environment:
   sdk: ^3.14.0
@@ -21,6 +21,7 @@ dependencies:
   qr_flutter: ^4.1.0
   pdf: ^3.13.1
   printing: ^5.15.1
+  url_launcher: ^6.3.3
 
 dev_dependencies:
   flutter_test:

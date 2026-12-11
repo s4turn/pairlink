@@ -70,6 +70,29 @@ third party in that flow.
 
 ## Distribution
 
+### Publish a private pilot update
+
+On the publishing Mac, bump the version and build number in `pubspec.yaml`,
+build both ARM64 debug packages from that checkout, and place them in
+`../target/artifacts` as `Pairlink-Android-arm64-debug.apk` and
+`Pairlink-macOS-arm64-debug.zip`. Use the same Android pilot signing key.
+Keep each release's original artifacts for retries. From this directory:
+
+```sh
+python3 scripts/publish_pilot.py --check
+# After the clean release commit is on GitHub:
+python3 scripts/publish_pilot.py
+```
+
+The publisher checks package identities, versions, the APK signer, and the Mac
+signature. It uploads the two packages and their checksums to a draft, checks
+GitHub's asset digests, and publishes the release on the private repository.
+Rerun with the same files after an interruption. A new version and build are
+required for replacement binaries. The user-facing [update guide](../docs/updates.md)
+covers existing installations and source-built platforms.
+
+### Android production signing
+
 A release build requires your upload or release key. Set
 `PAIRLINK_ANDROID_KEY_PROPERTIES` to a private properties file, or use
 `android/key.properties` (Git-ignored). Supply `storeFile`, `storePassword`,
