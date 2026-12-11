@@ -6,11 +6,11 @@ Pairlink pairs devices through private QR exchanges or four common introducers. 
 
 ## Update Pairlink
 
-Open **Device → Updates → View latest release** in Pairlink 0.2.1 or later. On an older build, open the [latest private pilot release](https://github.com/s4turn/pairlink/releases/latest) in a browser signed in with your invited GitHub account.
+Open **Device → Updates** to see the update available for your installation. For an older build, open the [public pilot releases](https://github.com/s4turn/pairlink/releases/latest).
 
-On Android ARM64, install the new pilot APK over the current app. On an Apple Silicon Mac, quit Pairlink and replace the app with the new pilot copy. Both flows keep the vault on your device. iPhone installation requires an Apple-signed build. The [update guide](docs/updates.md) covers desktop source builds and headless relays.
+Android ARM64 pilot users can install a matching APK over the existing app. Mac development, Linux and Windows users can build the tagged desktop release with one command. Keep the old app until the new build opens the same device ID and contacts. Apple-signed Mac and iPhone installations should use their original signed distribution channel. [Update and migration instructions](docs/updates.md)
 
-Pilot updates trust the private GitHub repository and its release maintainers. Android also checks that the update signer matches the installed pilot. The Mac pilot uses an ad-hoc signature and has no Apple-verified publisher identity. Pairlink's communication protocol uses the keys exchanged with contacts.
+The public pilot trusts the GitHub release maintainers for software distribution. Android checks the installed app's signer. Pairlink uses the keys exchanged with contacts to protect communication.
 
 ## Build
 

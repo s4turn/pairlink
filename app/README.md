@@ -70,26 +70,22 @@ third party in that flow.
 
 ## Distribution
 
-### Publish a private pilot update
+### Publish a public pilot update
 
-On the publishing Mac, bump the version and build number in `pubspec.yaml`,
-build both ARM64 debug packages from that checkout, and place them in
-`../target/artifacts` as `Pairlink-Android-arm64-debug.apk` and
-`Pairlink-macOS-arm64-debug.zip`. Use the same Android pilot signing key.
-Keep each release's original artifacts for retries. From this directory:
+Increment the Flutter package version and build number and the root Cargo package version. Commit the lockfile changes, test the release and push the commit to the public Pairlink repository. The publisher builds the Android ARM64 pilot APK from a clean checkout of that exact commit. Use the Android SDK and NDK listed above, the same pilot signing key, the Rust Android target, a Flutter SDK on PATH or in `FLUTTER_ROOT`, and an authenticated GitHub CLI for publishing.
+
+Run from `app/` on the publishing Mac:
 
 ```sh
-python3 scripts/publish_pilot.py --check
-# After the clean release commit is on GitHub:
+python3 scripts/publish_pilot.py --check --output-dir /tmp/pairlink-candidate
 python3 scripts/publish_pilot.py
 ```
 
-The publisher checks package identities, versions, the APK signer, and the Mac
-signature. It uploads the two packages and their checksums to a draft, checks
-GitHub's asset digests, and publishes the release on the private repository.
-Rerun with the same files after an interruption. A new version and build are
-required for replacement binaries. The user-facing [update guide](../docs/updates.md)
-covers existing installations and source-built platforms.
+The public release has an Android pilot APK, checksums, and a manifest identifying the source commit. The publisher verifies the destination repository, serializes release publication, uploads the complete set to a draft and checks GitHub's digests and immutability. Run `python3 scripts/publish_pilot.py --preflight` for a read-only remote check. A Mac development build stays local. Give Mac users the [source update instructions](../docs/updates.md#one-command-updates-from-source) until a compatible signed and notarized distribution is available.
+
+If a publishing process is killed while holding the release lock, confirm that all publishers have stopped. Read the lock's exact SHA using `git ls-remote origin refs/heads/pairlink-release-lock`. Clear that specific lock with `git push --force-with-lease=refs/heads/pairlink-release-lock:<observed-SHA> origin :refs/heads/pairlink-release-lock`, then rerun the publisher. The lease prevents removal if another process has since acquired a different lock.
+
+The [Mac distribution checks](../docs/macos-distribution.md) cover signing and qualification of a future Developer ID build.
 
 ### Android production signing
 

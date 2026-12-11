@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""Verify and publish the two installable Pairlink pilot packages from a Mac."""
+"""Build and publish the public Android pilot from an exact Git commit."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
-import plistlib
 import re
 import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import uuid
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO = "s4turn/pairlink"
+REPO_ID = 1492152178
+URL = f"https://github.com/{REPO}"
+LOCK = "heads/pairlink-release-lock"
+MANIFEST = "release-manifest.json"
+SUMS = "SHA256SUMS"
 APP_ID = "org.pairlink.pairlink"
-# Public fingerprint of the existing private pilot's debug APK. Android checks
-# the same signer when replacing an installed app while retaining its vault.
 PILOT_CERT = "8510234566b5efc40384668dffa6c5ab31049d9977890046709e1d9da2cc43bd"
 
 
@@ -30,19 +34,11 @@ def run(*args):
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
-def version_info():
-    spec = (ROOT / "app/pubspec.yaml").read_text()
-    match = re.search(r"^version:\s*(\d+\.\d+\.\d+)\+(\d+)\s*$", spec, re.MULTILINE)
+def version_info(commit):
+    spec = run("git", "show", f"{commit}:app/pubspec.yaml")
+    match = re.search(r"^version:\s*(\d+\.\d+\.\d+)\+([1-9]\d*)\s*$", spec, re.MULTILINE)
     require(match, "Set the Flutter package version to X.Y.Z+BUILD.")
-    return match.groups()
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return match[1], int(match[2])
 
 
 def verify_android(apk, version, build, tools):
@@ -61,35 +57,35 @@ def verify_android(apk, version, build, tools):
     run(tools / "zipalign", "-c", "-P", "16", "4", apk)
 
 
-def verify_macos(archive, version, build, temp):
-    extracted = temp / "macos"
-    run("ditto", "-x", "-k", archive, extracted)
-    app = extracted / "pairlink.app"
-    run("codesign", "--verify", "--deep", "--strict", app)
-    contents = app / "Contents"
-    kernel = contents / "Frameworks/App.framework/Versions/A/Resources/flutter_assets/kernel_blob.bin"
-    require(kernel.is_file() and kernel.stat().st_size > 0,
-            "Expected the macOS debug build that uses the pilot vault.")
-    with (contents / "Info.plist").open("rb") as source:
-        info = plistlib.load(source)
-    actual = (info["CFBundleIdentifier"], info["CFBundleShortVersionString"], info["CFBundleVersion"])
-    require(actual == (APP_ID, version, build), "macOS package ID, version or build differs.")
-    for binary in (contents / "MacOS/pairlink", contents / "Frameworks/pairlink.framework/pairlink"):
-        require(run("lipo", "-archs", binary) == "arm64", f"Unexpected architecture for {binary.name}.")
+def apk_name(version):
+    return f"Pairlink-{version}-Android-arm64-debug.apk"
 
 
-def prepare(artifacts, temp, version, build, tools):
-    inputs = {}
-    for name in ("Android-arm64-debug.apk", "macOS-arm64-debug.zip"):
-        target = temp / f"Pairlink-{version}-{name}"
-        shutil.copyfile(artifacts / f"Pairlink-{name}", target)
-        inputs[name] = target
-    verify_android(inputs["Android-arm64-debug.apk"], version, build, tools)
-    verify_macos(inputs["macOS-arm64-debug.zip"], version, build, temp)
-    sums = temp / "SHA256SUMS"
-    binaries = {p.name: sha256(p) for p in inputs.values()}
-    sums.write_text("".join(f"{digest}  {name}\n" for name, digest in sorted(binaries.items())))
-    return {**binaries, sums.name: sha256(sums)}
+def release_records(version, build, commit, apk_digest, apk_size):
+    name = apk_name(version)
+    require(re.fullmatch(r"[0-9a-f]{64}", apk_digest) and apk_size > 0, "Invalid APK digest or size.")
+    details = {"schema": 1, "repository_id": REPO_ID, "version": version, "build": build,
+               "commit": commit, "assets": {name: {"sha256": apk_digest, "size": apk_size}}}
+    manifest = (json.dumps(details, sort_keys=True, indent=2) + "\n").encode()
+    hashes = {name: apk_digest, MANIFEST: hashlib.sha256(manifest).hexdigest()}
+    sums = "".join(f"{digest}  {key}\n" for key, digest in sorted(hashes.items())).encode()
+    return {MANIFEST: manifest, SUMS: sums}, {**hashes, SUMS: hashlib.sha256(sums).hexdigest()}
+
+
+def prepare(directory, version, build, commit, tools):
+    from build_pilot import build_android
+    name = apk_name(version)
+    apk = directory / name
+    build_android(ROOT, commit, directory, apk)
+    verify_android(apk, version, build, tools)
+    digest = hashlib.sha256()
+    with apk.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    records, hashes = release_records(version, build, commit, digest.hexdigest(), apk.stat().st_size)
+    for filename, contents in records.items():
+        (directory / filename).write_bytes(contents)
+    return hashes
 
 
 def api(endpoint="", *, method="GET", data=None, optional=False):
@@ -105,6 +101,37 @@ def api(endpoint="", *, method="GET", data=None, optional=False):
     return json.loads(result.stdout) if result.stdout else None
 
 
+def check_destination():
+    repo = api()
+    require((repo["id"], repo["full_name"], repo["visibility"]) == (REPO_ID, REPO, "public"),
+            f"Publishing requires the public github.com/{REPO} repository with ID {REPO_ID}.")
+    require(api("/immutable-releases")["enabled"], "Enable immutable releases on the repository first.")
+
+
+@contextmanager
+def publication_lock(commit):
+    # Creating a new ref is atomic. Each holder gets its own object so releasing
+    # with an explicit Git lease cannot delete a different publisher's lock.
+    source = api(f"/git/commits/{commit}")
+    holder = api("/git/commits", method="POST", data={
+        "message": f"Pairlink release lock {uuid.uuid4()}", "tree": source["tree"]["sha"], "parents": [commit],
+    })["sha"]
+    try:
+        api("/git/refs", method="POST", data={"ref": "refs/" + LOCK, "sha": holder})
+    except RuntimeError:
+        current = api("/git/ref/" + LOCK, optional=True)
+        if current and current["object"]["sha"] != holder:
+            raise ValueError("Another publisher holds the release lock. Retry after it finishes.") from None
+        if not current:
+            raise
+        # An ambiguous response may follow a successful ref creation.
+    try:
+        yield
+    finally:
+        run("git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+            "push", "--quiet", f"--force-with-lease=refs/{LOCK}:{holder}", URL + ".git", f":refs/{LOCK}")
+
+
 def verify_tag(tag, commit):
     ref = api(f"/git/ref/tags/{tag}", optional=True)
     require(ref and ref["object"]["type"] == "commit" and ref["object"]["sha"] == commit,
@@ -112,7 +139,7 @@ def verify_tag(tag, commit):
 
 
 def release_for_tag(tag):
-    # Listing includes our unpublished draft after an interrupted upload.
+    # Authenticated release listings include unpublished drafts after interrupted uploads.
     page = 1
     while True:
         entries = api(f"/releases?per_page=100&page={page}")
@@ -125,33 +152,43 @@ def release_for_tag(tag):
 
 
 def release_notes(version, build, commit):
-    downloads = f"https://github.com/{REPO}/releases/download/v{version}/Pairlink-{version}"
-    return f"""Pairlink {version}, build {build}, private pilot. Source commit `{commit}`.
+    downloads = f"{URL}/releases/download/v{version}"
+    guide = f"{URL}/blob/{commit}/docs/updates.md"
+    return f"""Pairlink {version}, build {build}. Source commit `{commit}`.
 
-- **Android ARM64** — Download the APK and choose **Update** over the existing pilot. Keep the installed app and its data. [Download APK]({downloads}-Android-arm64-debug.apk)
-- **Apple Silicon Mac** — Quit Pairlink, unzip the download, and replace the old pilot app in the same location. Your vault and Keychain item stay in place. This is an ad-hoc-signed development build. [Download ZIP]({downloads}-macOS-arm64-debug.zip)
-- **iPhone, Windows and Linux** — This release has source for those targets. iPhone installation requires a separately signed build.
+- **Android ARM64 pilot** — Download the APK and choose **Update** over a pilot signed by the same key. Keep Pairlink installed to preserve the vault. [Download the pilot APK]({downloads}/{apk_name(version)})
+- **macOS, Windows and Linux** — This release provides the desktop source and a tagged-source updater. [Build or update the desktop app]({guide})
+- **iPhone** — Installation requires an Apple-signed build from your existing distribution channel.
 
-Open **Device → Updates** in the new app to find the next release. Compare the version and build shown in the app with the release title. SHA256SUMS contains the two download checksums.
-
-[Upgrade instructions for these builds, source-built desktops, and headless relays](https://github.com/{REPO}/blob/{commit}/docs/updates.md).
+The release manifest binds the APK digest to the source commit. SHA256SUMS lists the APK and manifest digests. [Update instructions]({guide})
 """
 
 
-def verify_assets(release, expected, *, resume=False):
-    uploaded = set()
-    for asset in release["assets"]:
-        name = asset["name"]
-        require(name in expected and name not in uploaded, f"Unexpected release asset {name}.")
-        if (resume and release["draft"] and asset["state"] == "starter" and asset["size"] == 0
-                and not asset.get("digest")):
-            # GitHub can leave an empty placeholder when an upload returns 502.
-            api(f"/releases/assets/{asset['id']}", method="DELETE")
-            continue
-        require(asset["state"] == "uploaded" and asset["digest"] == "sha256:" + expected[name],
-                f"Uploaded bytes differ or upload is incomplete for {name}. Inspect the draft before retrying.")
-        uploaded.add(name)
-    return uploaded
+def validate_release(release, tag, version, build, commit):
+    require(release["tag_name"] == tag and release["name"] == f"Pairlink {version} (build {build})"
+            and release["target_commitish"] == commit and not release["prerelease"],
+            "Existing release identity differs from the requested version and commit.")
+
+
+def verify_assets(release, hashes):
+    assets = release["assets"]
+    require(len(assets) == len(hashes) and {a["name"] for a in assets} == hashes.keys(),
+            "Release asset set is incomplete or unexpected.")
+    for asset in assets:
+        require(asset["state"] == "uploaded" and asset["digest"] == "sha256:" + hashes[asset["name"]],
+                f"GitHub asset bytes differ for {asset['name']}.")
+
+
+def verify_published(release, version, build, commit):
+    tag = "v" + version
+    validate_release(release, tag, version, build, commit)
+    require(not release["draft"] and release["immutable"], "GitHub did not report an immutable published release.")
+    verify_tag(tag, commit)
+    apk = next((a for a in release["assets"] if a["name"] == apk_name(version)), None)
+    require(apk and (apk.get("digest") or "").startswith("sha256:"), "Missing immutable APK digest.")
+    _, expected = release_records(version, build, commit, apk["digest"][7:], apk["size"])
+    verify_assets(release, expected)
+    return release["html_url"]
 
 
 def check_newer(version, build):
@@ -159,68 +196,102 @@ def check_newer(version, build):
     if latest:
         title = re.fullmatch(r"Pairlink (\d+\.\d+\.\d+) \(build (\d+)\)", latest["name"])
         require(title, "Cannot determine the previous pilot build from the latest release.")
-        version_tuple = lambda text: tuple(map(int, text.split(".")))
-        require(version_tuple(version) > version_tuple(title[1]) and int(build) > int(title[2]),
-                "The latest release already has an equal or newer version or build.")
+        require(tuple(map(int, version.split("."))) > tuple(map(int, title[1].split(".")))
+                and build > int(title[2]), "The latest release already has an equal or newer version or build.")
 
 
-def publish(temp, expected, version, build, commit):
-    require(api()["private"] is True, f"Publishing requires the private repository {REPO}.")
-    require(api(f"/commits/{commit}")["sha"] == commit, "Push the source commit to the private repository first.")
+def stage_assets(release, directory, hashes):
+    tag = release["tag_name"]
+    require(release["draft"], "Only unpublished draft assets may be updated.")
+    require(all(a["name"] in hashes for a in release["assets"]), "Draft contains an unexpected asset.")
+    present = set()
+    for asset in release["assets"]:
+        name = asset["name"]
+        if asset["state"] == "uploaded" and asset.get("digest") == "sha256:" + hashes[name]:
+            present.add(name)
+        else:
+            # A resumed build may have different debug paths or ZIP timestamps.
+            # Bring every draft asset to one complete, freshly verified build.
+            api(f"/releases/assets/{asset['id']}", method="DELETE")
+    for name in sorted(hashes.keys() - present):
+        run("gh", "release", "upload", tag, directory / name, "--repo", f"github.com/{REPO}")
+
+
+def publish(directory, expected, version, build, commit):
     tag = "v" + version
-    title = f"Pairlink {version} (build {build})"
-    body = release_notes(version, build, commit)
-    release = release_for_tag(tag)
-    if release is not None:
-        require(release["name"] == title and release["body"].splitlines() == body.splitlines()
-                and not release["prerelease"],
-                "Existing release metadata differs. Use a new version for changed releases.")
-    if release is None or release["draft"]:
+    check_destination()
+    with publication_lock(commit):
+        check_destination()
+        release = release_for_tag(tag)
+        if release:
+            validate_release(release, tag, version, build, commit)
+            if not release["draft"]:
+                return verify_published(release, version, build, commit)
         check_newer(version, build)
-    if api(f"/git/ref/tags/{tag}", optional=True) is None:
-        require(release is None, "The tag of an existing release was removed. Inspect its history.")
-        api("/git/refs", method="POST", data={"ref": "refs/tags/" + tag, "sha": commit})
-    verify_tag(tag, commit)
-    if release is None:
-        release = api("/releases", method="POST", data={"tag_name": tag, "target_commitish": commit,
-                      "name": title, "body": body, "draft": True, "prerelease": False})
-    endpoint = f"/releases/{release['id']}"
-    present = verify_assets(release, expected, resume=True)
-    if release["draft"]:
-        for name in sorted(expected.keys() - present):
-            run("gh", "release", "upload", tag, temp / name, "--repo", f"github.com/{REPO}")
-        require(verify_assets(api(endpoint), expected) == expected.keys(), "Draft assets are incomplete.")
-        check_newer(version, build)
+        if api(f"/git/ref/tags/{tag}", optional=True) is None:
+            require(release is None, "The tag of an existing release was removed. Inspect its history.")
+            api("/git/refs", method="POST", data={"ref": "refs/tags/" + tag, "sha": commit})
         verify_tag(tag, commit)
-        api(endpoint, method="PATCH", data={"draft": False, "make_latest": "true"})
-    final = api(endpoint)
-    require(not final["draft"] and verify_assets(final, expected) == expected.keys(), "Release is incomplete.")
-    verify_tag(tag, commit)
-    return final["html_url"]
+        metadata = {"name": f"Pairlink {version} (build {build})", "body": release_notes(version, build, commit)}
+        if release is None:
+            release = api("/releases", method="POST", data={
+                **metadata, "tag_name": tag, "target_commitish": commit, "draft": True, "prerelease": False,
+            })
+        endpoint = f"/releases/{release['id']}"
+        stage_assets(release, directory, expected)
+        verify_assets(api(endpoint), expected)
+        check_destination()
+        verify_tag(tag, commit)
+        check_newer(version, build)
+        api(endpoint, method="PATCH", data={**metadata, "draft": False, "make_latest": "true"})
+        final = api(endpoint)
+        verify_assets(final, expected)
+        url = verify_published(final, version, build, commit)
+        require(api("/releases/latest")["id"] == final["id"], "GitHub did not mark the new release latest.")
+        return url
 
 
 def main():
-    sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or
-               Path.home() / "Library/Android/sdk")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="verify local packages without contacting GitHub")
-    parser.add_argument("--artifacts", type=Path, default=ROOT / "target/artifacts")
+    sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+               or Path.home() / "Library/Android/sdk")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="build and verify locally without publishing")
+    mode.add_argument("--preflight", action="store_true", help="check the destination and commit without writing")
+    parser.add_argument("--output-dir", type=Path, help="save local --check outputs to a new directory")
     parser.add_argument("--android-build-tools", type=Path, default=sdk / "build-tools/36.0.0")
     args = parser.parse_args()
+    require(args.check or not args.output_dir, "--output-dir is used with --check.")
+    if args.output_dir:
+        require(not args.output_dir.exists(), "Choose a new directory for verified local outputs.")
     studio = Path("/Applications/Android Studio.app/Contents/jbr/Contents/Home")
     if studio.is_dir():
         os.environ.setdefault("JAVA_HOME", str(studio))
-    version, build = version_info()
-    if not args.check:
-        require(not run("git", "status", "--porcelain"), "Commit the release source before publishing.")
+    require(not run("git", "status", "--porcelain"), "Commit the release source before building a pilot update.")
     commit = run("git", "rev-parse", "HEAD")
-    with TemporaryDirectory(prefix="pairlink-publish-") as directory:
-        temp = Path(directory)
-        expected = prepare(args.artifacts, temp, version, build, args.android_build_tools)
+    version, build = version_info(commit)
+    if not args.check:
+        check_destination()
+        require(api(f"/commits/{commit}")["sha"] == commit, "Push the source commit to the public repository first.")
+        existing = release_for_tag("v" + version)
+        if existing and not existing["draft"]:
+            print(verify_published(existing, version, build, commit))
+            return
+        check_newer(version, build)
+        if args.preflight:
+            print(f"Public release preflight passed for {version} (build {build}) at {commit}.")
+            return
+    with TemporaryDirectory(prefix="pairlink-publish-") as workspace:
+        directory = Path(workspace)
+        hashes = prepare(directory, version, build, commit, args.android_build_tools)
         if args.check:
-            print(f"Verified Pairlink {version} (build {build})")
+            if args.output_dir:
+                args.output_dir.mkdir(parents=True)
+                for name in hashes:
+                    shutil.copy2(directory / name, args.output_dir / name)
+            print(f"Verified Pairlink {version} (build {build}) at {commit}.")
         else:
-            print(publish(temp, expected, version, build, commit))
+            print(publish(directory, hashes, version, build, commit))
 
 
 if __name__ == "__main__":

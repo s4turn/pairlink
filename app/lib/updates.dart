@@ -4,9 +4,28 @@ import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 final _releases = Uri.https('github.com', '/s4turn/pairlink/releases/latest');
+final _guide = Uri.https(
+  'github.com',
+  '/s4turn/pairlink/blob/main/docs/updates.md',
+);
+final _sourceGuide = _guide.replace(
+  fragment: 'one-command-updates-from-source',
+);
+const _distribution = MethodChannel('org.pairlink/distribution');
 
 Future<bool> _openExternally(Uri url) =>
     launchUrl(url, mode: LaunchMode.externalApplication);
+
+Future<bool> _acceptsPilotApk() async {
+  if (defaultTargetPlatform != TargetPlatform.android || !kDebugMode) {
+    return false;
+  }
+  try {
+    return await _distribution.invokeMethod<bool>('acceptsPilotApk') ?? false;
+  } on Exception {
+    return false;
+  }
+}
 
 class UpdateControls extends StatefulWidget {
   const UpdateControls({super.key, this.open = _openExternally});
@@ -18,16 +37,17 @@ class UpdateControls extends StatefulWidget {
 }
 
 class _UpdateControlsState extends State<UpdateControls> {
-  bool _showLink = false;
+  late final Future<bool> _pilotApk = _acceptsPilotApk();
+  Uri? _failedUrl;
 
-  Future<void> _viewRelease() async {
+  Future<void> _open(Uri url) async {
     bool opened;
     try {
-      opened = await widget.open(_releases);
+      opened = await widget.open(url);
     } on Exception {
       opened = false;
     }
-    if (mounted) setState(() => _showLink = !opened);
+    if (mounted) setState(() => _failedUrl = opened ? null : url);
   }
 
   @override
@@ -38,50 +58,77 @@ class _UpdateControlsState extends State<UpdateControls> {
       (final String version, _) => 'Installed $version',
       _ => 'Installed version unavailable',
     };
-    final instructions = switch (defaultTargetPlatform) {
-      TargetPlatform.android => 'Install the APK over your current app. Keep Pairlink installed to preserve your vault.',
-      TargetPlatform.macOS => 'Quit Pairlink and replace the app with the same edition from the new release.',
-      TargetPlatform.iOS =>
-        'iPhone updates require a signed build from your pilot organizer.',
-      _ => 'Follow the installation instructions for your platform in the release notes.',
-    };
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        const Text(
-          'Updates',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
-        ),
-        const SizedBox(height: 6),
-        Text(installed),
-        const SizedBox(height: 8),
-        Text(instructions),
-        const Text('Sign in to GitHub with the account invited to Pairlink.'),
-        const SizedBox(height: 12),
-        OutlinedButton.icon(
-          onPressed: _viewRelease,
-          icon: const Icon(Icons.open_in_new),
-          label: const Text('View latest release'),
-        ),
-        if (_showLink) ...[
-          const SizedBox(height: 8),
-          const Text('Open this link in your browser:'),
-          SelectableText(_releases.toString()),
-          TextButton(
-            onPressed: () async {
-              await Clipboard.setData(
-                ClipboardData(text: _releases.toString()),
-              );
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Release link copied.')),
-                );
-              }
-            },
-            child: const Text('Copy release link'),
+    return FutureBuilder<bool>(
+      future: _pilotApk,
+      builder: (context, snapshot) {
+        final (message, url, label) = switch (defaultTargetPlatform) {
+          TargetPlatform.android when snapshot.data == true => (
+            'Install the Android ARM64 pilot APK over this app and choose Update to keep your vault.',
+            _releases,
+            'View latest release',
           ),
-        ],
-      ],
+          TargetPlatform.android => (
+            'Update through the store or developer that signed this installation. Keep this app installed to retain your vault.',
+            _guide,
+            'Update instructions',
+          ),
+          TargetPlatform.iOS => (
+            'Update through the Apple signing channel that supplied this app. A signed iPhone build is required.',
+            _guide,
+            'Update instructions',
+          ),
+          TargetPlatform.macOS when kReleaseMode => (
+            'Use an update from the developer who signed this Mac edition. The public source updater builds the separate development edition.',
+            _guide,
+            'Update instructions',
+          ),
+          TargetPlatform.macOS => (
+            'Update this Mac development edition from source. Keep the current copy until you verify your device ID in the new build.',
+            _sourceGuide,
+            'Source update instructions',
+          ),
+          _ => (
+            'Build the latest tagged release for this computer.',
+            _sourceGuide,
+            'Source update instructions',
+          ),
+        };
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Updates',
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 6),
+            Text(installed),
+            const SizedBox(height: 8),
+            Text(message),
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: () => _open(url),
+              icon: const Icon(Icons.open_in_new),
+              label: Text(label),
+            ),
+            if (_failedUrl == url) ...[
+              const SizedBox(height: 8),
+              const Text('Open this link in your browser.'),
+              SelectableText(url.toString()),
+              TextButton(
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: url.toString()));
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Update link copied.')),
+                    );
+                  }
+                },
+                child: const Text('Copy update link'),
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 }
