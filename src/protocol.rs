@@ -1,0 +1,641 @@
+use crate::{
+    crypto::{code, decode, derive, mac, random, verify, Id, Key},
+    model::*,
+    now, parse_id, Result,
+};
+use pairlink_introduction::{split, Collector, Packet, Progress, Roster};
+use serde::Serialize;
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+const PAIR_TTL: u64 = 300;
+const INTRO_TTL: u64 = 7 * 86_400;
+const CLOCK_SKEW: u64 = 60;
+pub(crate) const MAIL_TTL: u64 = 14 * 86_400;
+
+fn live(expires: u64, ttl: u64) -> bool {
+    let time = now();
+    expires >= time && expires <= time.saturating_add(ttl).saturating_add(CLOCK_SKEW)
+}
+
+pub(crate) fn valid_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 96 || name.chars().any(char::is_control) {
+        return Err("enter a name between 1 and 96 bytes without control characters".into());
+    }
+    Ok(name.to_owned())
+}
+
+pub(crate) fn valid_text(text: &str) -> Result<()> {
+    if text.trim().is_empty() || text.len() > 8192 {
+        return Err("enter a message of up to 8192 bytes".into());
+    }
+    Ok(())
+}
+
+fn forward_id(roster: &Roster) -> Result<String> {
+    let tuple = (roster.sender, roster.recipient, roster.session);
+    let hash = crate::crypto::hash(&serde_json::to_vec(&tuple)?);
+    Ok(hex::encode(&hash[..16]))
+}
+
+fn pair_root(offer: &Offer, reply: &Reply) -> Result<Key> {
+    let mut inputs = Zeroizing::new([0; 64]);
+    inputs[..32].copy_from_slice(&offer.seed);
+    inputs[32..].copy_from_slice(&reply.seed);
+    derive(
+        &*inputs,
+        "physical pairing",
+        &(
+            offer.session,
+            &offer.from,
+            &reply.from,
+            offer.expires,
+            offer.mail,
+        ),
+    )
+}
+
+fn confirmation(
+    root: &Key,
+    role: &str,
+    session: Id,
+    from: Id,
+    to: Id,
+) -> Result<(Zeroizing<Key>, Vec<u8>)> {
+    let context = (session, from, to);
+    let key = Zeroizing::new(derive(root, role, &context)?);
+    Ok((key, serde_json::to_vec(&context)?))
+}
+
+impl State {
+    pub fn expire(&mut self) {
+        let time = now();
+        self.offers.retain(|_, item| item.expires >= time);
+        self.pending_pairs.retain(|_, item| item.expires >= time);
+        self.incoming
+            .retain(|_, item| item.invitation.expires >= time);
+        self.outgoing.retain(|_, item| item.expires >= time);
+        self.forwards.retain(|_, item| item.expires >= time);
+        self.outbox
+            .retain(|_, item| item.at.saturating_add(MAIL_TTL) >= time);
+        self.seen
+            .retain(|_, time_seen| time_seen.saturating_add(MAIL_TTL * 2) >= time);
+    }
+
+    pub fn peer(&self, peer: &Id) -> Result<&Contact> {
+        self.contacts
+            .get(&hex::encode(peer))
+            .ok_or_else(|| "pair with this device first".into())
+    }
+
+    fn direct_peer(&self, peer: &Id) -> Result<&Contact> {
+        let contact = self.peer(peer)?;
+        if contact.provenance != Provenance::Physical {
+            return Err("introducers must be paired in person".into());
+        }
+        Ok(contact)
+    }
+
+    fn add_contact(&mut self, profile: Profile, root: Key, provenance: Provenance) -> Result<()> {
+        let id = hex::encode(profile.id);
+        if profile.id == self.profile.id || self.contacts.contains_key(&id) {
+            return Err("this device is already paired".into());
+        }
+        self.contacts.insert(
+            id,
+            Contact {
+                profile,
+                root,
+                provenance,
+            },
+        );
+        Ok(())
+    }
+
+    fn enqueue(&mut self, envelope: Envelope, message: Option<String>) {
+        self.outbox.insert(
+            envelope.fingerprint(),
+            Queued {
+                envelope,
+                message,
+                at: now(),
+                carriers: vec![],
+            },
+        );
+    }
+
+    fn queue_to(&mut self, to: Id, payload: &Payload, message: Option<String>) -> Result<()> {
+        let envelope =
+            Envelope::encrypt(&self.peer(&to)?.root, self.profile.id, to, None, payload)?;
+        self.enqueue(envelope, message);
+        Ok(())
+    }
+
+    pub fn pair_start(&mut self, mail: bool) -> Result<Value> {
+        let offer = Offer {
+            session: random()?,
+            from: self.profile.clone(),
+            expires: now() + PAIR_TTL,
+            seed: random()?,
+            mail,
+        };
+        // A new invitation invalidates the previous unused offer from this device.
+        self.offers.clear();
+        let encoded = code("offer", &offer)?;
+        self.offers.insert(hex::encode(offer.session), offer);
+        Ok(json!({"code": encoded}))
+    }
+
+    pub fn pair_reply(&mut self, encoded: &str, by_mail: bool) -> Result<Value> {
+        let offer = decode::<Offer>("offer", encoded)?;
+        valid_name(&offer.from.name)?;
+        let session = hex::encode(offer.session);
+        if by_mail != offer.mail {
+            return Err("this invitation uses a different pairing method".into());
+        }
+        let used = format!("used-offer:{session}");
+        if self.seen.contains_key(&used)
+            || !live(offer.expires, PAIR_TTL)
+            || offer.from.id == self.profile.id
+            || self.pending_pairs.contains_key(&session)
+            || self.contacts.contains_key(&hex::encode(offer.from.id))
+        {
+            return Err("this invitation is expired, in use, or already paired".into());
+        }
+        let mut reply = Reply {
+            session: offer.session,
+            from: self.profile.clone(),
+            to: offer.from.id,
+            seed: random()?,
+            tag: [0; 32],
+        };
+        let root = Zeroizing::new(pair_root(&offer, &reply)?);
+        let (key, data) = confirmation(
+            &root,
+            "confirm responder",
+            offer.session,
+            reply.from.id,
+            reply.to,
+        )?;
+        reply.tag = mac(&key, &data);
+        let mut result = json!({"peer_name": offer.from.name});
+        if by_mail {
+            let envelope = Envelope::encrypt(
+                &offer.seed,
+                self.profile.id,
+                offer.from.id,
+                Some(offer.session),
+                &Payload::PairReply(reply),
+            )?;
+            self.enqueue(envelope, None);
+        } else {
+            result["code"] = json!(code("reply", &reply)?);
+        }
+        let contact = Contact {
+            profile: offer.from.clone(),
+            root: *root,
+            provenance: if by_mail {
+                Provenance::SingleScan
+            } else {
+                Provenance::Physical
+            },
+        };
+        self.seen.insert(used, now());
+        self.pending_pairs.insert(
+            session,
+            PendingPair {
+                expires: offer.expires,
+                contact,
+            },
+        );
+        Ok(result)
+    }
+
+    fn finish_reply(&mut self, reply: &Reply, by_mail: bool) -> Result<Confirm> {
+        valid_name(&reply.from.name)?;
+        let session = hex::encode(reply.session);
+        let offer = self
+            .offers
+            .get(&session)
+            .ok_or("pairing invitation expired or already used")?;
+        if offer.mail != by_mail {
+            return Err("this invitation uses a different pairing method".into());
+        }
+        if reply.to != self.profile.id
+            || reply.from.id == self.profile.id
+            || !live(offer.expires, PAIR_TTL)
+        {
+            return Err("reply is for a different or expired invitation".into());
+        }
+        let root = Zeroizing::new(pair_root(offer, reply)?);
+        let (key, data) = confirmation(
+            &root,
+            "confirm responder",
+            reply.session,
+            reply.from.id,
+            reply.to,
+        )?;
+        verify(&key, &data, &reply.tag)?;
+        let (key, data) = confirmation(
+            &root,
+            "confirm initiator",
+            reply.session,
+            reply.to,
+            reply.from.id,
+        )?;
+        let result = Confirm {
+            session: reply.session,
+            from: reply.to,
+            to: reply.from.id,
+            tag: mac(&key, &data),
+        };
+        self.add_contact(
+            reply.from.clone(),
+            *root,
+            if by_mail {
+                Provenance::SingleScan
+            } else {
+                Provenance::Physical
+            },
+        )?;
+        self.offers.remove(&session);
+        Ok(result)
+    }
+
+    pub fn pair_finish(&mut self, encoded: &str) -> Result<Value> {
+        let reply = decode::<Reply>("reply", encoded)?;
+        let result = self.finish_reply(&reply, false)?;
+        Ok(json!({"code": code("confirm", &result)?, "peer_name": reply.from.name}))
+    }
+
+    fn confirm_pair(&mut self, confirm: &Confirm) -> Result<String> {
+        let session = hex::encode(confirm.session);
+        let pending = self
+            .pending_pairs
+            .get(&session)
+            .ok_or("pairing expired or already completed")?;
+        if confirm.from != pending.contact.profile.id
+            || confirm.to != self.profile.id
+            || !live(pending.expires, PAIR_TTL)
+        {
+            return Err("confirmation is for a different or expired pairing".into());
+        }
+        let (key, data) = confirmation(
+            &pending.contact.root,
+            "confirm initiator",
+            confirm.session,
+            confirm.from,
+            confirm.to,
+        )?;
+        verify(&key, &data, &confirm.tag)?;
+        let profile = pending.contact.profile.clone();
+        let name = profile.name.clone();
+        self.add_contact(profile, pending.contact.root, pending.contact.provenance)?;
+        self.pending_pairs.remove(&session);
+        Ok(name)
+    }
+
+    pub fn pair_confirm(&mut self, encoded: &str) -> Result<Value> {
+        Ok(json!({"peer_name": self.confirm_pair(&decode::<Confirm>("confirm", encoded)?)?}))
+    }
+
+    pub fn send(&mut self, peer: Id, text: &str) -> Result<Value> {
+        valid_text(text)?;
+        let msg = random::<16>()?;
+        let id = hex::encode(msg);
+        self.queue_to(
+            peer,
+            &Payload::Text {
+                id: msg,
+                text: text.to_owned(),
+            },
+            Some(id.clone()),
+        )?;
+        self.messages.push(Message {
+            id: id.clone(),
+            peer,
+            text: text.to_owned(),
+            outgoing: true,
+            status: "queued".into(),
+            at: now(),
+        });
+        Ok(json!({"id": id}))
+    }
+
+    pub fn intro_invite(&mut self, sender: Id, routes: [Id; 4], name: &str) -> Result<Value> {
+        let name = valid_name(name)?;
+        for route in &routes {
+            self.direct_peer(route)?;
+        }
+        if self.contacts.contains_key(&hex::encode(sender)) {
+            return Err("this device is already paired".into());
+        }
+        if self.incoming.len() >= 64 {
+            return Err("too many unexpired introduction invitations".into());
+        }
+        let roster = Roster {
+            session: random()?,
+            sender,
+            recipient: self.profile.id,
+            routes,
+        };
+        Collector::new(roster)?;
+        let invitation = Invitation {
+            roster,
+            expires: now() + INTRO_TTL,
+        };
+        let encoded = code("introduction", &invitation)?;
+        self.incoming.insert(
+            hex::encode(roster.session),
+            IncomingIntro {
+                invitation,
+                name,
+                packets: vec![],
+            },
+        );
+        Ok(json!({"code": encoded}))
+    }
+
+    pub fn intro_start(&mut self, encoded: &str, name: &str) -> Result<Value> {
+        let invitation = decode::<Invitation>("introduction", encoded)?;
+        let roster = invitation.roster;
+        let name = valid_name(name)?;
+        let session = hex::encode(roster.session);
+        if roster.sender != self.profile.id
+            || !live(invitation.expires, INTRO_TTL)
+            || self.contacts.contains_key(&hex::encode(roster.recipient))
+            || self.outgoing.contains_key(&session)
+        {
+            return Err("invitation is expired, in use, or belongs to another sender".into());
+        }
+        for route in &roster.routes {
+            self.direct_peer(route)?;
+        }
+        let root = Zeroizing::new(random::<32>()?);
+        for packet in split(roster, &root)? {
+            let route = roster.routes[usize::from(packet.index)];
+            self.queue_to(
+                route,
+                &Payload::Introduce {
+                    packet,
+                    expires: invitation.expires,
+                },
+                None,
+            )?;
+        }
+        let contact = Contact {
+            profile: Profile {
+                id: roster.recipient,
+                name,
+            },
+            root: *root,
+            provenance: Provenance::Introduced,
+        };
+        self.outgoing.insert(
+            session,
+            PendingPair {
+                contact,
+                expires: invitation.expires,
+            },
+        );
+        Ok(json!({"sent": 4}))
+    }
+
+    pub fn intro_forward(&mut self, session: Id) -> Result<Value> {
+        let session = hex::encode(session);
+        let forward = self
+            .forwards
+            .get(&session)
+            .ok_or("no unexpired introduction to forward")?;
+        let to = forward.packet.roster.recipient;
+        self.direct_peer(&to)?;
+        let payload = Payload::Forward {
+            packet: forward.packet.clone(),
+            expires: forward.expires,
+        };
+        self.queue_to(to, &payload, None)?;
+        self.forwards.remove(&session);
+        Ok(json!({}))
+    }
+
+    fn receive_forward(&mut self, from: Id, packet: Packet, expires: u64) -> Result<()> {
+        let session = hex::encode(packet.roster.session);
+        self.direct_peer(&from)?;
+        let draft = self
+            .incoming
+            .get_mut(&session)
+            .ok_or("no matching invitation")?;
+        if draft.invitation.roster != packet.roster
+            || draft.invitation.expires != expires
+            || packet.roster.routes.get(usize::from(packet.index)) != Some(&from)
+        {
+            return Err("packet has the wrong roster or route".into());
+        }
+        if draft
+            .packets
+            .iter()
+            .any(|existing| existing.index == packet.index)
+        {
+            return Ok(());
+        }
+        let mut collector = Collector::new(draft.invitation.roster)?;
+        for prior in &draft.packets {
+            collector.push(prior.roster.routes[usize::from(prior.index)], prior.clone())?;
+        }
+        if let Progress::Complete(root) = collector.push(from, packet.clone())? {
+            let root = Zeroizing::new(root);
+            let profile = Profile {
+                id: packet.roster.sender,
+                name: draft.name.clone(),
+            };
+            self.add_contact(profile, *root, Provenance::Introduced)?;
+            self.queue_to(
+                packet.roster.sender,
+                &Payload::IntroAck {
+                    session: packet.roster.session,
+                },
+                None,
+            )?;
+            self.incoming.remove(&session);
+        } else {
+            draft.packets.push(packet);
+        }
+        Ok(())
+    }
+
+    pub fn introductions(&self) -> Value {
+        let mut list = vec![];
+        for (task, f) in &self.forwards {
+            let roster = &f.packet.roster;
+            if let (Ok(sender), Ok(recipient)) =
+                (self.peer(&roster.sender), self.peer(&roster.recipient))
+            {
+                list.push(json!({"session":task, "sender_name":sender.profile.name,
+                    "recipient_name":recipient.profile.name, "status":"forwardable"}));
+            }
+        }
+        for (session, draft) in &self.incoming {
+            list.push(json!({"session":session, "sender_name":draft.name,
+                "recipient_name":self.profile.name, "status":"waiting", "received":draft.packets.len()}));
+        }
+        for (session, draft) in &self.outgoing {
+            list.push(json!({"session":session, "sender_name":self.profile.name,
+                "recipient_name":draft.contact.profile.name, "status":"awaiting_confirmation"}));
+        }
+        json!(list)
+    }
+
+    fn receive_text(&mut self, from: Id, id: Id, text: String) -> Result<()> {
+        valid_text(&text)?;
+        let id_string = hex::encode(id);
+        if !self
+            .messages
+            .iter()
+            .any(|m| !m.outgoing && m.peer == from && m.id == id_string)
+        {
+            self.messages.push(Message {
+                id: id_string,
+                peer: from,
+                text,
+                outgoing: false,
+                status: "received".into(),
+                at: now(),
+            });
+        }
+        self.queue_to(from, &Payload::Ack { id }, None)
+    }
+
+    pub fn receive(&mut self, envelope: &Envelope) -> Result<()> {
+        if envelope.to != self.profile.id || envelope.from == self.profile.id {
+            return Err("not addressed to this device".into());
+        }
+        let fingerprint = envelope.fingerprint();
+        if self.seen.contains_key(&fingerprint) {
+            return Ok(());
+        }
+        let from = envelope.from;
+        if let Some(session) = envelope.bootstrap {
+            let offer = self
+                .offers
+                .get(&hex::encode(session))
+                .ok_or("invitation unavailable")?;
+            if !offer.mail {
+                return Err("this invitation requires a second private scan".into());
+            }
+            let seed = &offer.seed;
+            let Payload::PairReply(reply) = envelope.decrypt(seed)? else {
+                return Err("expected an invitation reply".into());
+            };
+            if reply.from.id != from || reply.session != session {
+                return Err("invitation reply has the wrong sender or session".into());
+            }
+            let confirm = self.finish_reply(&reply, true)?;
+            self.queue_to(from, &Payload::PairConfirm(confirm), None)?;
+        } else if let Ok(contact) = self.peer(&from) {
+            match envelope.decrypt(&contact.root)? {
+                Payload::Text { id, text } => self.receive_text(from, id, text)?,
+                Payload::Ack { id } => {
+                    let id = hex::encode(id);
+                    if let Some(m) = self
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.peer == from && m.outgoing && m.id == id)
+                    {
+                        m.status = "acknowledged".into();
+                    }
+                }
+                Payload::Introduce { packet, expires } => {
+                    let roster = packet.roster;
+                    self.direct_peer(&from)?;
+                    self.direct_peer(&roster.recipient)?;
+                    if roster.sender != from
+                        || !live(expires, INTRO_TTL)
+                        || roster.routes.get(usize::from(packet.index)) != Some(&self.profile.id)
+                    {
+                        return Err("introduction uses the wrong route".into());
+                    }
+                    Collector::new(roster)?;
+                    self.forwards
+                        .entry(forward_id(&roster)?)
+                        .or_insert(Forward { packet, expires });
+                }
+                Payload::Forward { packet, expires } => {
+                    self.receive_forward(from, packet, expires)?
+                }
+                _ => return Err("unexpected message for a paired contact".into()),
+            }
+        } else {
+            self.receive_pending(from, envelope)?;
+        }
+        self.seen.insert(fingerprint, now());
+        Ok(())
+    }
+
+    fn receive_pending(&mut self, from: Id, envelope: &Envelope) -> Result<()> {
+        for pair in self
+            .pending_pairs
+            .values()
+            .filter(|pair| pair.contact.profile.id == from)
+        {
+            if let Ok(Payload::PairConfirm(confirm)) = envelope.decrypt(&pair.contact.root) {
+                self.confirm_pair(&confirm)?;
+                return Ok(());
+            }
+        }
+        for (session, pair) in &self.outgoing {
+            if pair.contact.profile.id == from {
+                if let Ok(Payload::IntroAck { session: claimed }) =
+                    envelope.decrypt(&pair.contact.root)
+                {
+                    if *session == hex::encode(claimed) {
+                        let session = session.clone();
+                        self.add_contact(
+                            pair.contact.profile.clone(),
+                            pair.contact.root,
+                            Provenance::Introduced,
+                        )?;
+                        self.outgoing.remove(&session);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err("sender unavailable or packet failed authentication".into())
+    }
+
+    pub fn revoke(&mut self, peer: Id) -> Result<Value> {
+        let id = hex::encode(peer);
+        self.contacts.remove(&id);
+        self.grants.remove(&id);
+        self.outbox.retain(|_, item| item.envelope.to != peer);
+        self.pending_pairs
+            .retain(|_, item| item.contact.profile.id != peer);
+        self.outgoing
+            .retain(|_, item| item.contact.profile.id != peer);
+        self.incoming.retain(|_, item| {
+            item.invitation.roster.sender != peer && !item.invitation.roster.routes.contains(&peer)
+        });
+        self.forwards.retain(|_, item| {
+            item.packet.roster.sender != peer && item.packet.roster.recipient != peer
+        });
+        Ok(json!({}))
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ContactView<'a> {
+    pub id: String,
+    pub name: &'a str,
+    pub provenance: Provenance,
+}
+
+pub(crate) fn routes(ids: &[String]) -> Result<[Id; 4]> {
+    let routes = ids
+        .iter()
+        .map(|id| parse_id(id))
+        .collect::<Result<Vec<Id>>>()?;
+    routes
+        .try_into()
+        .map_err(|_| "select four different physical introducers".into())
+}

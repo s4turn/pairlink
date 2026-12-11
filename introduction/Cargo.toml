@@ -1,0 +1,15 @@
+[package]
+name = "pairlink-introduction"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+getrandom = "0.2"
+hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

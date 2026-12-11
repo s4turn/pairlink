@@ -1,0 +1,12 @@
+.tooling/
+.dart_tool/
+.flutter-plugins-dependencies
+.packages
+build/
+.idea/
+*.iml
+
+native/*
+!native/.gitkeep
+
+__pycache__/
