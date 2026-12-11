@@ -23,6 +23,11 @@ and needs its development dependencies when building. The printing plugin
 uses GTK 3 Unix printing headers on Linux and downloads a PDFium binary
 at build time on Windows and Linux.
 
+On macOS, `flutter build macos --debug` produces the local app bundle under
+`build/macos/Build/Products/Debug/`. Debug/profile builds use a distinct
+encrypted development vault and a local macOS Keychain item. A macOS release
+build uses the Data Protection Keychain and requires a valid signing setup.
+
 ## Mobile
 
 On a Mac with Xcode, install the needed Rust targets and stage the device or
@@ -35,8 +40,14 @@ python3 scripts/stage_native.py ios-simulator-arm64
 flutter run -d <device>
 ```
 
-For an Android ARM64 device, install the Android SDK and NDK, then stage the
-Rust library with the NDK compiler/linker configured. For example, with
+For a compile-only iPhone build, use `flutter build ios --debug --no-codesign`
+after staging the device library. If Xcode rejects a framework's Finder
+metadata, build from a checkout and Flutter SDK outside cloud-synced folders.
+Unsigned builds require Apple signing and device provisioning before installation.
+
+For an Android ARM64 device, install SDK platforms 35 and 36, Build-Tools
+36.0.0, Platform-Tools, Command-line Tools, and NDK 28.2.13676358 from SDK
+Manager. Then stage the Rust library with the NDK compiler/linker. For example, with
 `cargo-ndk` available:
 
 ```sh
